@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sys
 from pathlib import Path
 
@@ -13,6 +12,51 @@ from fold_calibration import load_fold_params
 from make_folds import cv_roles, load_manifest
 from osgdf_preprocessing import apply_sg_filter
 from prepare_dataset import Letterbox
+
+
+def letterbox_label_file(
+    label_path: Path, dest: Path, height: int, width: int, target: int
+) -> None:
+    """Write the label with its coordinates mapped into the letterboxed frame.
+
+    The fold image is letterboxed (scaled and padded onto a target x target
+    canvas), so its labels must follow the same transform. Copying the raw
+    label unchanged puts every mask in the wrong place on any non-square image.
+    Polygon lines (class x1 y1 x2 y2 ...) map point by point; box lines
+    (class cx cy w h) map their centre and scale their size. Output
+    coordinates are normalised to the canvas. A background image gets an
+    empty label file.
+    """
+    if dest.exists() or dest.is_symlink():
+        dest.unlink()
+    if not label_path.exists():
+        dest.write_text("")
+        return
+    lb = Letterbox.build(height, width, target)
+    out_w, out_h = lb.output_size[1], lb.output_size[0]
+
+    def clip(v: float) -> float:
+        return min(1.0, max(0.0, v))
+
+    out_lines = []
+    for line in label_path.read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 5:
+            cx, cy, bw, bh = (float(v) for v in parts[1:])
+            ((px, py),) = lb.apply_points([(cx, cy)])
+            nw = bw * width * lb.scale / out_w
+            nh = bh * height * lb.scale / out_h
+            coords = (clip(px / out_w), clip(py / out_h), clip(nw), clip(nh))
+        elif len(parts) >= 7 and len(parts) % 2 == 1:
+            vals = [float(v) for v in parts[1:]]
+            pts = list(zip(vals[0::2], vals[1::2]))
+            coords = []
+            for px, py in lb.apply_points(pts):
+                coords.extend((clip(px / out_w), clip(py / out_h)))
+        else:
+            continue
+        out_lines.append(parts[0] + " " + " ".join(f"{c:.6f}" for c in coords))
+    dest.write_text("\n".join(out_lines) + ("\n" if out_lines else ""))
 
 
 def denoise_to_disk(
@@ -35,34 +79,6 @@ def denoise_to_disk(
     out = np.rint(np.clip(filtered, 0.0, 1.0) * 255.0).astype(np.uint8)
     if not cv2.imwrite(str(out_path), out):
         raise OSError(f"could not write image: {out_path}")
-
-
-def place_label(label_path: Path, dest: Path, use_symlink: bool) -> None:
-    """Put the raw label at dest by copying (default) or symlinking.
-
-    Copying is the default because symlinks fail silently on WSL/NTFS and other
-    Windows-backed filesystems: the link is created but dangles, Ultralytics
-    reads the label as missing, and every annotated image is silently treated
-    as background. Labels are a few hundred bytes each, so copying all of them
-    costs under a megabyte and always works.
-
-    A background image has no source label; an empty label file is written so
-    Ultralytics registers it as a negative sample, not a missing one.
-    """
-    if dest.exists() or dest.is_symlink():
-        dest.unlink()
-    if not label_path.exists():
-        dest.write_text("")
-        return
-    if use_symlink:
-        try:
-            dest.symlink_to(label_path.resolve())
-            # Verify the link actually resolves; on NTFS it may not.
-            if dest.read_text() is not None:
-                return
-        except (OSError, NotImplementedError):
-            pass
-    shutil.copyfile(label_path, dest)
 
 
 def write_dataset_yaml(fold_dir: Path, class_names: list[str], has_test: bool) -> Path:
@@ -95,7 +111,6 @@ def build_fold(
     class_names: list[str],
     target: int,
     image_format: str,
-    use_symlink: bool,
 ) -> dict:
     """Materialise one cross-validation iteration into an Ultralytics dataset."""
     roles = cv_roles(fold, n_folds)
@@ -118,7 +133,12 @@ def build_fold(
             poly,
             target,
         )
-        place_label(record["label_path"], labels_dir / f"{stem}.txt", use_symlink)
+        img_h, img_w = cv2.imread(
+            str(record["image_path"]), cv2.IMREAD_GRAYSCALE
+        ).shape[:2]
+        letterbox_label_file(
+            record["label_path"], labels_dir / f"{stem}.txt", img_h, img_w, target
+        )
         counts[role] += 1
 
     yaml_path = write_dataset_yaml(fold_dir, class_names, has_test=counts["test"] > 0)
@@ -156,12 +176,6 @@ def parse_args() -> argparse.Namespace:
         default=-1,
         help="build a single fold instead of all (-1 = all)",
     )
-    parser.add_argument(
-        "--link",
-        action="store_true",
-        help="symlink labels instead of copying; only safe on "
-        "filesystems with working symlinks (not WSL/NTFS)",
-    )
     return parser.parse_args()
 
 
@@ -188,7 +202,6 @@ def main() -> int:
             args.class_names,
             args.target_size,
             args.image_format,
-            args.link,
         )
         print(
             f"fold {summary['fold']}: window {summary['window']}, "
