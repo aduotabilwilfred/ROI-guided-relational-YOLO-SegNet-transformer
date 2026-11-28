@@ -103,10 +103,23 @@ class FoldDataset(Dataset):
       gt_label  scalar, 1.0 if the file has any box, 0.0 otherwise.
     """
 
-    def __init__(self, fold_dir: Path, role: str, image_size: int = 512):
+    # Augmentation ranges. The paper names flips, rotations, zoom and contrast
+    # jitter without magnitudes; these follow the detector settings on the
+    # two-stage branch, except zoom, which is milder (0.5-1.5x can push small
+    # tumours off the canvas).
+    AUG_DEGREES = 10.0
+    AUG_FLIP_P = 0.5
+    AUG_ZOOM = (0.75, 1.25)
+    AUG_CONTRAST = (0.8, 1.2)
+    AUG_GAIN = (0.8, 1.2)  # brightness gain, as Ultralytics hsv_v=0.2
+
+    def __init__(
+        self, fold_dir: Path, role: str, image_size: int = 512, augment: bool = False
+    ):
         self.images_dir = fold_dir / role / "images"
         self.labels_dir = fold_dir / role / "labels"
         self.size = image_size
+        self.augment = augment
         self.paths = sorted(self.images_dir.glob("*.png")) + sorted(
             self.images_dir.glob("*.jpg")
         )
@@ -114,32 +127,67 @@ class FoldDataset(Dataset):
     def __len__(self) -> int:
         return len(self.paths)
 
-    def _read_label(self, label_path: Path):
-        mask = np.zeros((self.size, self.size), dtype=np.uint8)
-        first_box = np.zeros(4, dtype=np.float32)
-        has_box = False
+    def _read_polygons(self, label_path: Path) -> list[np.ndarray]:
+        """Polygons in pixel coordinates of the (already letterboxed) image."""
+        polys = []
         if not label_path.exists():
-            return mask, first_box, has_box
+            return polys
         for line in label_path.read_text().splitlines():
             parts = line.split()
             if len(parts) < 7:
                 continue
             coords = np.array([float(v) for v in parts[1:]], dtype=np.float64)
-            pts = coords.reshape(-1, 2)
-            cv2.fillPoly(mask, [(pts * self.size).astype(np.int32)], 1)
+            polys.append(coords.reshape(-1, 2) * self.size)
+        return polys
+
+    def _augment(self, img: np.ndarray, polys: list[np.ndarray], rng):
+        """One random affine (rotation, zoom, flip) applied to the image and the
+        polygon points together, then contrast and brightness-gain jitter on the image."""
+        size = self.size
+        angle = rng.uniform(-self.AUG_DEGREES, self.AUG_DEGREES)
+        zoom = rng.uniform(*self.AUG_ZOOM)
+        mat = cv2.getRotationMatrix2D((size / 2, size / 2), angle, zoom)
+        img = cv2.warpAffine(
+            img, mat, (size, size), flags=cv2.INTER_LINEAR, borderValue=0
+        )
+        polys = [np.c_[p, np.ones(len(p))] @ mat.T for p in polys]
+        if rng.random() < self.AUG_FLIP_P:
+            img = cv2.flip(img, 1)
+            polys = [np.c_[size - p[:, 0], p[:, 1]] for p in polys]
+        contrast = rng.uniform(*self.AUG_CONTRAST)
+        gain = rng.uniform(*self.AUG_GAIN)
+        mean = img.mean()
+        img = np.clip(((img - mean) * contrast + mean) * gain, 0, 255)
+        return img.astype(np.uint8), polys
+
+    def _targets(self, polys: list[np.ndarray]):
+        """Mask from every polygon; box from the first polygon still in frame."""
+        size = self.size
+        mask = np.zeros((size, size), dtype=np.uint8)
+        first_box = np.zeros(4, dtype=np.float32)
+        has_box = False
+        for pts in polys:
+            cv2.fillPoly(mask, [pts.astype(np.int32)], 1)
             if not has_box:
-                x1, y1 = pts[:, 0].min(), pts[:, 1].min()
-                x2, y2 = pts[:, 0].max(), pts[:, 1].max()
-                first_box = np.array([x1, y1, x2, y2], dtype=np.float32)
-                has_box = True
+                x1, y1 = np.clip(pts.min(axis=0), 0, size)
+                x2, y2 = np.clip(pts.max(axis=0), 0, size)
+                if x2 > x1 and y2 > y1:
+                    first_box = np.array([x1, y1, x2, y2], dtype=np.float32) / size
+                    has_box = True
+        # A tumour pushed fully out of frame leaves nothing to label.
+        has_box = has_box and bool(mask.any())
         return mask, first_box, has_box
 
     def __getitem__(self, index: int) -> dict:
         path = self.paths[index]
         img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        polys = self._read_polygons(self.labels_dir / f"{path.stem}.txt")
+        if self.augment:
+            img, polys = self._augment(img, polys, np.random.default_rng())
+        mask, gt_box, has_box = self._targets(polys)
+        if not has_box:
+            gt_box = np.zeros(4, dtype=np.float32)
         rgb = np.repeat(img[None], 3, axis=0).astype(np.float32) / 255.0
-
-        mask, gt_box, has_box = self._read_label(self.labels_dir / f"{path.stem}.txt")
         return {
             "image": torch.from_numpy(rgb),
             "mask": torch.from_numpy(mask).float(),
@@ -200,12 +248,13 @@ def train_one_fold(
     fold_idx: int,
     cls_weight: float = 1.0,
     pos_weight: float = 1.0,
+    augment: bool = True,
 ) -> YOLOSegNet:
     opt = torch.optim.AdamW(model.parameters(), lr=lr)
     # Cosine annealing from lr down to 0 over the run (paper: cosine schedule).
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
     loader = DataLoader(
-        FoldDataset(fold_dir, "train", model.image_size),
+        FoldDataset(fold_dir, "train", model.image_size, augment=augment),
         batch_size=batch_size,
         shuffle=True,
         collate_fn=collate,
@@ -433,6 +482,11 @@ def parse_args() -> argparse.Namespace:
         help="peak learning rate; cosine-annealed to 0 over --epochs",
     )
     p.add_argument(
+        "--no-augment",
+        action="store_true",
+        help="turn off training augmentation (flip, rotation, zoom, contrast)",
+    )
+    p.add_argument(
         "--pos-weight",
         type=float,
         default=55.0,
@@ -515,6 +569,7 @@ def main() -> int:
             "batch_size": args.batch_size,
             "lr": args.lr,
             "pos_weight": args.pos_weight,
+            "augment": not args.no_augment,
             "image_size": args.image_size,
             "embed_dim": args.embed_dim,
             "num_heads": args.num_heads,
@@ -576,6 +631,7 @@ def main() -> int:
             fold,
             cls_weight=args.cls_weight,
             pos_weight=args.pos_weight,
+            augment=not args.no_augment,
         )
         torch.save(model.state_dict(), args.output / f"model_fold{fold}.pth")
 
