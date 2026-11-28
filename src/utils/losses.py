@@ -35,6 +35,25 @@ def bce_dice_loss(
     return bce_weight * bce + (1 - bce_weight) * dsc
 
 
+def seg_objective(
+    logits: torch.Tensor, target: torch.Tensor, pos_weight: float = 1.0
+) -> torch.Tensor:
+    """
+    Segmentation loss used for training and evaluation.
+
+    pos_weight == 1 gives the plain 0.5 BCE + 0.5 Dice. Otherwise the BCE term
+    weights tumour pixels by pos_weight, which stops the head from predicting
+    empty masks when tumour is a small share of pixels (about 1.7% in BTXRD).
+    """
+    if pos_weight == 1.0:
+        return bce_dice_loss(logits, target)
+    if target.dim() == 3:
+        target = target.unsqueeze(1)
+    weight = torch.tensor(pos_weight, device=logits.device, dtype=logits.dtype)
+    bce = F.binary_cross_entropy_with_logits(logits, target.float(), pos_weight=weight)
+    return 0.5 * bce + 0.5 * dice_loss(logits, target)
+
+
 @torch.no_grad()
 def dice_coefficient(
     logits: torch.Tensor,

@@ -54,7 +54,7 @@ class BiLevelRoutingAttention(nn.Module):
         tokens_per_reg = rh * rw
 
         t = x.view(b, c, s, rh, s, rw)
-        t = t.permute(0, 2, 4, 1, 3, 5).reshape(b, n_reg, tokens_per_reg, c)
+        t = t.permute(0, 2, 4, 3, 5, 1).reshape(b, n_reg, tokens_per_reg, c)
 
         q = self.q(t)
         k = self.k(t)
@@ -109,4 +109,5 @@ class BiLevelRoutingAttention(nn.Module):
         v_spatial = (
             v.view(b, s, s, rh, rw, c).permute(0, 5, 1, 3, 2, 4).reshape(b, c, h, w)
         )
+        out = out.reshape(b, c, h, w)
         return out + self.lce(v_spatial)

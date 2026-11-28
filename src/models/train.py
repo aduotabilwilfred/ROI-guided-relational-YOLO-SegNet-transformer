@@ -13,7 +13,7 @@ from torch.utils.data import DataLoader, Dataset
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from models.train_handoff import FrozenYOLOFeatures
-from utils.losses import bce_dice_loss
+from utils.losses import seg_objective
 from utils.relational_head import HeadConfig, buildHead
 
 
@@ -134,11 +134,14 @@ def train_one_fold(
     lr: float,
     mlrun: MLflowRun = None,
     fold_idx: int = 0,
+    pos_weight: float = 1.0,
 ) -> torch.nn.Module:
     detector = FrozenYOLOFeatures(str(weights), imgsz=cfg.image_size)
     detector.model.to(device)
     head = buildHead(cfg).to(device)
     opt = torch.optim.AdamW(head.parameters(), lr=lr)
+    # Cosine annealing from lr to 0 over the run, as in the paper.
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
     train_ds = FoldImageDataset(fold_dir, "train", cfg.image_size)
     loader = DataLoader(
@@ -163,7 +166,7 @@ def train_one_fold(
             boxes = detector.detect_boxes(batch["path"])
             opt.zero_grad()
             logits = head(feats, boxes)
-            loss = bce_dice_loss(logits, targets)
+            loss = seg_objective(logits, targets, pos_weight)
             loss.backward()
             opt.step()
             running += loss.item()
@@ -182,11 +185,13 @@ def train_one_fold(
                 train_total += images.shape[0]
 
         epoch_loss = running / len(loader)
+        epoch_lr = opt.param_groups[0]["lr"]
+        sched.step()
         eps = 1e-7
         train_dice = (2 * train_inter + eps) / (train_pred + train_gt + eps)
         train_acc = train_correct / train_total if train_total > 0 else 0.0
         print(
-            f" fold {fold_dir.name} | epoch {epoch + 1}/{epochs} | loss {epoch_loss:.4f} | dice {train_dice:.4f} | acc {train_acc:.4f}"
+            f" fold {fold_dir.name} | epoch {epoch + 1}/{epochs} | lr {epoch_lr:.2e} | loss {epoch_loss:.4f} | dice {train_dice:.4f} | acc {train_acc:.4f}"
         )
 
         if mlrun is not None:
@@ -207,6 +212,7 @@ def accumulate_fold_dice(
     batch_size: int,
     presence_min_pixels: int = 20,
     role: str = "test",
+    pos_weight: float = 1.0,
 ) -> tuple[int, int, int, float, int, int]:
     """
     Return (intersection, pred_area, gt_area, test_loss, correct, total) over a fold's test images
@@ -227,7 +233,7 @@ def accumulate_fold_dice(
         feats = detector.extract_features(images)
         boxes = detector.detect_boxes(batch["path"])
         logits = head(feats, boxes)
-        loss = bce_dice_loss(logits, targets)
+        loss = seg_objective(logits, targets, pos_weight)
         running_loss += loss.item()
         pred = (logits.sigmoid() > 0.5).float()
 
@@ -262,8 +268,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=Path("runs/relational_head"))
     parser.add_argument("--n-folds", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--batch-size", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument(
+        "--lr", type=float, default=1e-4, help="peak lr, cosine-annealed"
+    )
+    parser.add_argument(
+        "--pos-weight",
+        type=float,
+        default=55.0,
+        help="BCE weight on tumour pixels; 1.0 disables it",
+    )
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
@@ -301,6 +315,7 @@ def main() -> int:
             "epochs": args.epochs,
             "batch_size": args.batch_size,
             "lr": args.lr,
+            "pos_weight": args.pos_weight,
             "image_size": args.image_size,
             "n_folds": args.n_folds,
             "embed_dim": cfg.embed_dim,
@@ -335,6 +350,7 @@ def main() -> int:
             lr=args.lr,
             mlrun=mlrun,
             fold_idx=fold,
+            pos_weight=args.pos_weight,
         )
 
         torch.save(head.state_dict(), args.output / f"head_fold{fold}.pth")
@@ -346,6 +362,7 @@ def main() -> int:
             cfg=cfg,
             device=args.device,
             batch_size=args.batch_size,
+            pos_weight=args.pos_weight,
         )
 
         fold_dice = (2 * inter + eps) / (pred + gt + eps)
