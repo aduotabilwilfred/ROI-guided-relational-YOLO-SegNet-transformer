@@ -100,6 +100,9 @@ def train_one_fold(
     from ultralytics import YOLO
 
     model = YOLO(model_arch)
+    # Absolute path: Ultralytics 8.4 nests a relative project under
+    # runs/<task>/, so the weights would not be where stage 2 looks.
+    project = Path(project).resolve()
     args = dict(PAPER_TRAIN_ARGS)
     args.update(extra)
     model.train(
