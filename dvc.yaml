@@ -89,10 +89,13 @@ stages:
   # One FHEO run per fold, on that fold's own train/val split: every other
   # fold's train or val holds this fold's test images, so sharing one tuned
   # set across folds would leak test data into the hyperparameters.
+  # Budget per fold: 4 x (2 + 1) = 12 candidates x 4 epochs = 48 head epochs,
+  # about one full 50-epoch run; 5 folds = about 5 runs. The paper's 20 x 50
+  # (and even 8 x 10 x 10 epochs) does not fit Kaggle's GPU time per fold.
   tune_fheo:
     foreach: [0, 1, 2, 3, 4]
     do:
-      cmd: python src/models/fheo.py --fold-dir outputs/ultralytics_folds/fold_${item} --weights runs/segment_cv/fold_${item}/weights/best.pt --output outputs/fheo/fold_${item}/best_params.json --population 8 --iterations 10 --eval-epochs 10 --pos-weight 55 --device cuda
+      cmd: python src/models/fheo.py --fold-dir outputs/ultralytics_folds/fold_${item} --weights runs/segment_cv/fold_${item}/weights/best.pt --output outputs/fheo/fold_${item}/best_params.json --population 4 --iterations 2 --eval-epochs 4 --pos-weight 55 --device cuda
       deps:
         - outputs/ultralytics_folds/fold_${item}
         - runs/segment_cv/fold_${item}/weights/best.pt
