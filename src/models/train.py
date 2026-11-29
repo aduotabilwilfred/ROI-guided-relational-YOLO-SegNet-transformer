@@ -513,7 +513,19 @@ def parse_args() -> argparse.Namespace:
         help="where train_folds.py wrote each fold's weights",
     )
     parser.add_argument("--output", type=Path, default=Path("runs/relational_head"))
-    parser.add_argument("--n-folds", type=int, default=5)
+    parser.add_argument(
+        "--n-folds",
+        type=int,
+        default=5,
+        help="folds in the CV; the summary covers every fold with results",
+    )
+    parser.add_argument(
+        "--only-fold",
+        type=int,
+        default=None,
+        help="train and test one fold, then re-summarise all folds that have "
+        "results (for splitting a 5-fold run over sessions)",
+    )
     parser.add_argument("--epochs", type=int, default=50)
     # Tunable hyperparameters default to None so an explicit flag can be told
     # apart from the default; resolve_hyperparameters fills them in.
@@ -576,14 +588,102 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+FOLD_CSV_COLUMNS = (
+    "fold",
+    "dice",
+    "acc",
+    "detector_dice",
+    "detector_acc",
+    "box_iou",
+    "selected_epoch",
+)
+ACROSS_FOLD_METRICS = {
+    "dice": "dice",
+    "acc_mask_derived": "acc",
+    "detector_dice": "detector_dice",
+    "box_iou": "box_iou",
+}
+
+
+def mean_sd(values: list[float]) -> dict:
+    """Mean and sample SD (ddof=1) across folds; SD is None for one fold."""
+    arr = np.asarray(values, dtype=np.float64)
+    sd = float(arr.std(ddof=1)) if arr.size > 1 else None
+    return {"mean": float(arr.mean()), "sd": sd, "n": int(arr.size)}
+
+
+def summarise_folds(per_fold: dict[int, dict]) -> dict:
+    """
+    Pooled metrics over all folds' test images, plus mean +/- SD across folds.
+
+    Pooled Dice sums intersections and areas over every test image; the
+    across-fold mean +/- SD treats each fold's metric as one sample, as the
+    paper reports it (its Table 3 lists per-fold values).
+    """
+    eps = 1e-7
+    tot = {
+        k: sum(r[k] for r in per_fold.values())
+        for k in (
+            "intersection",
+            "pred_area",
+            "gt_area",
+            "correct",
+            "total",
+            "detector_intersection",
+            "detector_pred_area",
+            "detector_correct",
+            "box_iou_n",
+            "box_iou_sum",
+            "box_iou_hits",
+        )
+    }
+    n_img, n_box = tot["total"], tot["box_iou_n"]
+    return {
+        "folds": sorted(per_fold),
+        "pooled_dice": (2 * tot["intersection"] + eps)
+        / (tot["pred_area"] + tot["gt_area"] + eps),
+        "pooled_acc": tot["correct"] / n_img if n_img else 0.0,
+        "pooled_detector_dice": (2 * tot["detector_intersection"] + eps)
+        / (tot["detector_pred_area"] + tot["gt_area"] + eps),
+        "pooled_detector_acc": tot["detector_correct"] / n_img if n_img else 0.0,
+        "pooled_box_iou": tot["box_iou_sum"] / n_box if n_box else 0.0,
+        "pooled_box_iou_at_0.5": tot["box_iou_hits"] / n_box if n_box else 0.0,
+        "pooled_box_iou_n": n_box,
+        "across_folds": {
+            name: mean_sd([r[key] for r in per_fold.values()])
+            for name, key in ACROSS_FOLD_METRICS.items()
+        }
+        if per_fold
+        else {},
+        "notes": {
+            "acc": "mask-derived: predicted area > 20 px vs non-empty ground truth",
+            "box_iou": "top-confidence detector box vs first-polygon box, "
+            "tumour images only; 0.0 when the detector finds no box",
+            "sd": "sample standard deviation (ddof=1) across folds",
+        },
+        "per_fold": per_fold,
+    }
+
+
+def write_fold_csv(per_fold: dict[int, dict], path: Path) -> None:
+    """One row per fold, for paired tests on fold-wise metrics."""
+    import csv
+
+    with path.open("w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(FOLD_CSV_COLUMNS)
+        for fold in sorted(per_fold):
+            r = per_fold[fold]
+            writer.writerow([fold] + [r[c] for c in FOLD_CSV_COLUMNS[1:]])
+
+
 def main() -> int:
     args = parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     # Resolve every fold's hyperparameters up front so a leak or a missing
     # FHEO file stops the run before any training.
-    fold_hp = {
-        fold: resolve_hyperparameters(args, fold) for fold in range(args.n_folds)
-    }
+    run_folds = range(args.n_folds) if args.only_fold is None else [args.only_fold]
+    fold_hp = {fold: resolve_hyperparameters(args, fold) for fold in run_folds}
 
     mlrun = MLflowRun(
         enabled=not args.no_mlflow,
@@ -612,20 +712,25 @@ def main() -> int:
             }
         )
 
-    total_inter = total_pred = total_gt = 0
-    total_correct = total_pixels = 0
-    total_det_inter = total_det_pred = total_det_correct = 0
-    all_box_ious: list[float] = []
     eps = 1e-7
-    per_fold = {}
+    folds_to_run = range(args.n_folds) if args.only_fold is None else [args.only_fold]
+    # Check every detector first so a missing one does not stop a long run
+    # halfway.
+    missing = [
+        str(args.detector_project / f"fold_{k}/weights/best.pt")
+        for k in folds_to_run
+        if not (args.detector_project / f"fold_{k}/weights/best.pt").exists()
+    ]
+    if missing:
+        raise SystemExit(
+            "detector weights not found:\n  "
+            + "\n  ".join(missing)
+            + "\ntrain the YOLOv8 detectors (train_folds.py) first"
+        )
 
-    for fold in range(args.n_folds):
+    for fold in folds_to_run:
         fold_dir = args.folds_root / f"fold_{fold}"
         weights = args.detector_project / f"fold_{fold}/weights/best.pt"
-        if not weights.exists():
-            raise SystemExit(
-                f"detector weights not found: {weights}\ntrain the YOLOv8 detector (train.py) first"
-            )
 
         hp, hp_source = fold_hp[fold]
         args.lr, args.batch_size = hp["lr"], hp["batch_size"]
@@ -673,7 +778,8 @@ def main() -> int:
         det_dice = (2 * r["det_inter"] + eps) / (r["det_pred_area"] + gt + eps)
         det_acc = r["det_correct"] / test_total if test_total > 0 else 0.0
         box_iou, box_hit = box_iou_summary(r["box_ious"])
-        per_fold[fold] = {
+        record = {
+            "fold": fold,
             "dice": fold_dice,
             "acc": test_acc,
             "intersection": inter,
@@ -687,75 +793,102 @@ def main() -> int:
             "box_iou": box_iou,
             "box_iou_at_0.5": box_hit,
             "box_iou_n": len(r["box_ious"]),
+            "box_iou_sum": float(sum(r["box_ious"])),
+            "box_iou_hits": int(sum(v >= 0.5 for v in r["box_ious"])),
+            "correct": test_correct,
+            "total": test_total,
+            "detector_correct": r["det_correct"],
             "selected_epoch": info["selected_epoch"],
             "best_val_dice": info["best_val_dice"],
             "val_dice_per_epoch": info["val_dice"],
             "hyperparameters": hp,
             "hyperparameter_sources": hp_source,
+            "settings": {
+                "epochs": args.epochs,
+                "pos_weight": args.pos_weight,
+                "select_on_val": args.select_on_val,
+                "image_size": args.image_size,
+            },
         }
+        (args.output / f"fold_{fold}_metrics.json").write_text(
+            json.dumps(record, indent=2)
+        )
         print(
-            f" fold {fold} test loss {test_loss:.4f}\n"
+            f" fold {fold} test loss {test_loss:.4f} | selected epoch "
+            f"{info['selected_epoch']}\n"
             f"   head     | dice {fold_dice:.4f} | acc (mask-derived) {test_acc:.4f}\n"
             f"   detector | dice {det_dice:.4f} | acc (mask-derived) {det_acc:.4f}\n"
             f"   detector box IoU {box_iou:.4f} | IoU>=0.5 {box_hit:.4f} "
             f"(n={len(r['box_ious'])} tumour images)"
         )
+        for key, value in (
+            ("test_loss", test_loss),
+            ("test_dice", fold_dice),
+            ("test_acc", test_acc),
+            ("detector_dice", det_dice),
+            ("detector_acc", det_acc),
+            ("test_box_iou", box_iou),
+            ("test_box_iou_at_0.5", box_hit),
+        ):
+            mlrun.log_metric(f"fold_{fold}_{key}", value, step=args.epochs)
 
-        mlrun.log_metric(f"fold_{fold}_test_loss", test_loss, step=args.epochs)
-        mlrun.log_metric(f"fold_{fold}_test_dice", fold_dice, step=args.epochs)
-        mlrun.log_metric(f"fold_{fold}_test_acc", test_acc, step=args.epochs)
-        mlrun.log_metric(f"fold_{fold}_detector_dice", det_dice, step=args.epochs)
-        mlrun.log_metric(f"fold_{fold}_detector_acc", det_acc, step=args.epochs)
-        mlrun.log_metric(f"fold_{fold}_test_box_iou", box_iou, step=args.epochs)
-        mlrun.log_metric(f"fold_{fold}_test_box_iou_at_0.5", box_hit, step=args.epochs)
-
-        total_inter += inter
-        total_pred += pred
-        total_gt += gt
-        total_correct += test_correct
-        total_pixels += test_total
-        total_det_inter += r["det_inter"]
-        total_det_pred += r["det_pred_area"]
-        total_det_correct += r["det_correct"]
-        all_box_ious.extend(r["box_ious"])
-
-    pooled = (2 * total_inter + eps) / (total_pred + total_gt + eps)
-    pooled_acc = total_correct / total_pixels if total_pixels > 0 else 0.0
-    det_pooled = (2 * total_det_inter + eps) / (total_det_pred + total_gt + eps)
-    det_pooled_acc = total_det_correct / total_pixels if total_pixels > 0 else 0.0
-    pooled_box_iou, pooled_box_hit = box_iou_summary(all_box_ious)
-    report = {
-        "pooled_dice": pooled,
-        "pooled_acc": pooled_acc,
-        "pooled_detector_dice": det_pooled,
-        "pooled_detector_acc": det_pooled_acc,
-        "pooled_box_iou": pooled_box_iou,
-        "pooled_box_iou_at_0.5": pooled_box_hit,
-        "pooled_box_iou_n": len(all_box_ious),
-        "notes": {
-            "acc": "mask-derived: predicted area > 20 px vs non-empty ground truth",
-            "box_iou": "top-confidence detector box vs first-polygon box, "
-            "tumour images only; 0.0 when the detector finds no box",
-        },
-        "per_fold": per_fold,
+    # Summarise every fold that has results, including folds trained in
+    # earlier sessions (--only-fold), so a 5-fold run can be split.
+    per_fold = {}
+    for fold in range(args.n_folds):
+        path = args.output / f"fold_{fold}_metrics.json"
+        if path.exists():
+            per_fold[fold] = json.loads(path.read_text())
+    absent = [k for k in range(args.n_folds) if k not in per_fold]
+    if absent:
+        print(
+            f"\nWARNING: no results yet for folds {absent}; summary covers "
+            f"folds {sorted(per_fold)} only"
+        )
+    settings = {
+        json.dumps(r.get("settings"), sort_keys=True) for r in per_fold.values()
     }
+    if len(settings) > 1:
+        print(
+            "\nWARNING: the summarised folds were trained with different "
+            f"settings: {sorted(settings)}; delete stale fold_K_metrics.json "
+            "files from earlier runs if that is not intended"
+        )
+    report = summarise_folds(per_fold)
     (args.output / "pooled_metrics.json").write_text(json.dumps(report, indent=2))
-    mlrun.log_metric("pooled_dice", pooled)
-    mlrun.log_metric("pooled_acc", pooled_acc)
-    mlrun.log_metric("pooled_detector_dice", det_pooled)
-    mlrun.log_metric("pooled_detector_acc", det_pooled_acc)
-    mlrun.log_metric("pooled_box_iou", pooled_box_iou)
-    mlrun.log_metric("pooled_box_iou_at_0.5", pooled_box_hit)
+    write_fold_csv(per_fold, args.output / "per_fold_metrics.csv")
+
+    for key in (
+        "pooled_dice",
+        "pooled_acc",
+        "pooled_detector_dice",
+        "pooled_detector_acc",
+        "pooled_box_iou",
+        "pooled_box_iou_at_0.5",
+    ):
+        mlrun.log_metric(key, report[key])
+    for name, stats in report["across_folds"].items():
+        mlrun.log_metric(f"mean_{name}", stats["mean"])
+        if stats["sd"] is not None:
+            mlrun.log_metric(f"sd_{name}", stats["sd"])
     mlrun.end()
 
+    print(f"\npooled over the test sets of folds {sorted(per_fold)}")
     print(
-        f"\npooled over all test folds\n"
-        f"  head     | dice {pooled:.4f} | acc (mask-derived) {pooled_acc:.4f}\n"
-        f"  detector | dice {det_pooled:.4f} | acc (mask-derived) {det_pooled_acc:.4f}\n"
-        f"  detector box IoU {pooled_box_iou:.4f} | IoU>=0.5 {pooled_box_hit:.4f} "
-        f"(n={len(all_box_ious)} tumour images)"
+        f"  head     | dice {report['pooled_dice']:.4f} | acc (mask-derived) "
+        f"{report['pooled_acc']:.4f}\n"
+        f"  detector | dice {report['pooled_detector_dice']:.4f} | acc "
+        f"(mask-derived) {report['pooled_detector_acc']:.4f}\n"
+        f"  detector box IoU {report['pooled_box_iou']:.4f} | IoU>=0.5 "
+        f"{report['pooled_box_iou_at_0.5']:.4f} (n={report['pooled_box_iou_n']} "
+        "tumour images)"
     )
+    print(f"mean +/- SD across folds (n={len(per_fold)}, sample SD)")
+    for name, stats in report["across_folds"].items():
+        sd = "n/a" if stats["sd"] is None else f"{stats['sd']:.4f}"
+        print(f"  {name:22s} {stats['mean']:.4f} +/- {sd}")
     print(f"metrics written to {args.output / 'pooled_metrics.json'}")
+    print(f"per-fold table written to {args.output / 'per_fold_metrics.csv'}")
     return 0
 
 
