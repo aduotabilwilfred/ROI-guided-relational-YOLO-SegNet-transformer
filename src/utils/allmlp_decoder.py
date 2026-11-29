@@ -13,7 +13,12 @@ class AllMLPDecoder(nn.Module):
     """
 
     def __init__(
-        self, in_channels: list[int], embed_dim: int, num_classes: int, out_size: int
+        self,
+        in_channels: list[int],
+        embed_dim: int,
+        num_classes: int,
+        out_size: int,
+        dropout: float = 0.0,
     ):
         super().__init__()
         self.out_size = out_size
@@ -25,6 +30,8 @@ class AllMLPDecoder(nn.Module):
             nn.BatchNorm2d(embed_dim),
             nn.ReLU(inplace=True),
         )
+        # Dropout before the classifier, as in SegFormer's All-MLP decoder.
+        self.drop = nn.Dropout2d(dropout)
         self.classifier = nn.Conv2d(embed_dim, num_classes, kernel_size=1)
 
     def forward(self, feats: list[torch.Tensor]) -> torch.Tensor:
@@ -38,7 +45,7 @@ class AllMLPDecoder(nn.Module):
                 )
             fused.append(x)
         x = self.fuse(torch.cat(fused, dim=1))
-        logits = self.classifier(x)
+        logits = self.classifier(self.drop(x))
         return F.interpolate(
             logits,
             size=(self.out_size, self.out_size),

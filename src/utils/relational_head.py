@@ -23,6 +23,10 @@ class HeadConfig:
     top_k: int = 4  # BiLRA routing top_k
     num_classes: int = 1  # segmentation classes
     use_bilra_in_head: bool = True
+    # Tuned by FHEO (paper range 0.1-0.5). The paper does not say where it is
+    # applied; it is used on the RTrB attention branches and before the
+    # decoder's classifier. 0.0 keeps the untuned behaviour.
+    dropout: float = 0.0
 
 
 class RelationalStage(nn.Module):
@@ -45,7 +49,10 @@ class RelationalStage(nn.Module):
                 top_k=cfg.top_k,
             )
         self.rtrb = RelationalTransformerBlock(
-            in_channels, embed_dim=cfg.embed_dim, num_heads=cfg.num_heads
+            in_channels,
+            embed_dim=cfg.embed_dim,
+            num_heads=cfg.num_heads,
+            dropout=cfg.dropout,
         )
         self.project = nn.Conv2d(2 * cfg.embed_dim, cfg.embed_dim, kernel_size=1)
 
@@ -82,6 +89,7 @@ class RelationalSegHead(nn.Module):
             embed_dim=c.embed_dim,
             num_classes=c.num_classes,
             out_size=c.image_size,
+            dropout=c.dropout,
         )
 
     def forward(

@@ -21,7 +21,13 @@ class RelationalTransformerBlock(nn.Module):
     Returns (B, 2 * embed_dim, H, W).
     """
 
-    def __init__(self, in_channels: int, embed_dim: int = 128, num_heads: int = 8):
+    def __init__(
+        self,
+        in_channels: int,
+        embed_dim: int = 128,
+        num_heads: int = 8,
+        dropout: float = 0.0,
+    ):
         super().__init__()
         if embed_dim % num_heads != 0:
             raise ValueError(
@@ -51,6 +57,11 @@ class RelationalTransformerBlock(nn.Module):
         # embed_dim so the channel-concat output is a clean 2 * embed_dim.
         self.out_sa = nn.Conv2d(in_channels, embed_dim, kernel_size=1)
         self.out_ca = nn.Conv2d(in_channels, embed_dim, kernel_size=1)
+
+        # Dropout on each attention branch before its residual add, where a
+        # standard transformer block drops its attention output. The paper
+        # tunes a dropout rate but does not say where it is applied.
+        self.drop = nn.Dropout(dropout)
 
     def _project_qkv(self, feat, conv):
         # feat (B, C, H, W) -> tokens (B, H*W, embed_dim)
@@ -131,8 +142,8 @@ class RelationalTransformerBlock(nn.Module):
         g_ca_map = to_map(g_ca)
 
         # Residual learning: w_k is a 1x1 conv, residual add to feat.
-        f_sa = self.w_sa(g_sa_map) + feat
-        f_ca = self.w_ca(g_ca_map) + feat
+        f_sa = self.w_sa(self.drop(g_sa_map)) + feat
+        f_ca = self.w_ca(self.drop(g_ca_map)) + feat
 
         # Project each head to embed_dim and concatenate over channels
         out = torch.cat([self.out_sa(f_sa), self.out_ca(f_ca)], dim=1)

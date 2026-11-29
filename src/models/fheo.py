@@ -17,6 +17,7 @@ class Param:
     high: float
     is_int: bool = False
     log_scale: bool = False
+    multiple_of: int = 1
 
     def decode(self, unit: float) -> float:
         """
@@ -30,6 +31,9 @@ class Param:
             val = self.low + unit * (self.high - self.low)
         if self.is_int:
             val = round(val)
+            if self.multiple_of > 1:
+                val = int(round(val / self.multiple_of) * self.multiple_of)
+                val = int(np.clip(val, self.low, self.high))
         return val
 
 
@@ -55,7 +59,8 @@ def default_search_space() -> SearchSpace:
             Param("lr", 1e-5, 1e-2, log_scale=True),
             Param("batch_size", 8, 32, is_int=True),
             Param("dropout", 0.1, 0.5),
-            Param("embed_dim", 128, 512, is_int=True),
+            # Multiples of 8: the RTrB needs embed_dim divisible by num_heads.
+            Param("embed_dim", 128, 512, is_int=True, multiple_of=8),
             Param("reduction", 1, 8, is_int=True),
         ]
     )
@@ -193,6 +198,7 @@ def tune_relational_head(
             base_cfg,
             embed_dim=int(params["embed_dim"]),
             reduction=int(params["reduction"]),
+            dropout=float(params["dropout"]),
         )
         head, detector = train_one_fold(
             fold_dir,
