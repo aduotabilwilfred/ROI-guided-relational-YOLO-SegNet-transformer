@@ -104,9 +104,8 @@ class FoldImageDataset(Dataset):
         """
         Ground-truth box for box IoU: bounds of the first polygon, normalised xyxy.
 
-        Same rule as the Eastwood branch (train_yoloseg.FoldDataset._targets):
-        the first polygon with a non-empty clipped box, and only when the
-        mask is non-empty. Returns zeros when there is no such box.
+        Uses the first polygon with a non-empty clipped box, and only when
+        the mask is non-empty. Returns zeros when there is no such box.
         """
         box = np.zeros(4, dtype=np.float32)
         if not label_path.exists() or not mask.any():
