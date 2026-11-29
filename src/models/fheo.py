@@ -209,7 +209,7 @@ def tune_relational_head(
             embed_dim=int(params["embed_dim"]),
             dropout=float(params["dropout"]),
         )
-        head, detector = train_one_fold(
+        head, detector, info = train_one_fold(
             fold_dir,
             weights,
             cfg_candidate,
@@ -219,6 +219,9 @@ def tune_relational_head(
             lr=float(params["lr"]),
             pos_weight=pos_weight,
         )
+        if info["best_val_dice"] is not None:
+            # Best epoch's val Dice: the same selection the final run makes.
+            return float(info["best_val_dice"])
         inter, pred, gt, _test_loss, _correct, _total = accumulate_fold_dice(
             head,
             detector,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 import cv2
@@ -175,7 +176,19 @@ def train_one_fold(
     mlrun: MLflowRun = None,
     fold_idx: int = 0,
     pos_weight: float = 1.0,
-) -> torch.nn.Module:
+    select_on_val: bool = True,
+) -> tuple[torch.nn.Module, FrozenYOLOFeatures, dict]:
+    """
+    Train the head on the fold's train subsets and return (head, detector, info).
+
+    With select_on_val, the head is scored after every epoch by pooled Dice
+    on the fold's val subset (eval mode, no augmentation), and the weights
+    of the best epoch (earliest on ties) are restored before returning, so
+    saving and testing use the selected epoch. The test subset is not read.
+    If the val subset is empty, a warning is printed and the last epoch is
+    kept. info holds selected_epoch (1-based), best_val_dice and the
+    per-epoch val_dice list.
+    """
     detector = FrozenYOLOFeatures(str(weights), imgsz=cfg.image_size)
     detector.model.to(device)
     head = buildHead(cfg).to(device)
@@ -188,8 +201,19 @@ def train_one_fold(
         train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate
     )
 
-    head.train()
+    val_size = len(FoldImageDataset(fold_dir, "val", cfg.image_size))
+    if select_on_val and val_size == 0:
+        print(
+            f"WARNING: {fold_dir / 'val'} has no images; "
+            "keeping the last epoch instead of selecting on validation"
+        )
+        select_on_val = False
+    best_state, best_val, best_epoch = None, -1.0, epochs
+    val_history: list[float] = []
+
     for epoch in range(epochs):
+        head.train()  # evaluate_fold leaves it in eval mode
+        start = time.time()
         running = 0.0
         train_inter = train_pred = train_gt = 0
         train_correct = train_total = 0
@@ -230,8 +254,33 @@ def train_one_fold(
         eps = 1e-7
         train_dice = (2 * train_inter + eps) / (train_pred + train_gt + eps)
         train_acc = train_correct / train_total if train_total > 0 else 0.0
+        train_time = time.time() - start
+
+        val_text = ""
+        if select_on_val:
+            v = evaluate_fold(
+                head,
+                detector,
+                fold_dir,
+                cfg,
+                device,
+                batch_size,
+                role="val",
+                pos_weight=pos_weight,
+            )
+            val_dice = (2 * v["inter"] + eps) / (v["pred_area"] + v["gt_area"] + eps)
+            val_history.append(val_dice)
+            if val_dice > best_val:
+                best_val, best_epoch = val_dice, epoch + 1
+                best_state = {
+                    k: t.detach().cpu().clone() for k, t in head.state_dict().items()
+                }
+            val_text = f" | val dice {val_dice:.4f}"
+            if mlrun is not None:
+                mlrun.log_metric(f"fold_{fold_idx}_val_dice", val_dice, step=epoch)
+
         print(
-            f" fold {fold_dir.name} | epoch {epoch + 1}/{epochs} | lr {epoch_lr:.2e} | loss {epoch_loss:.4f} | dice {train_dice:.4f} | acc {train_acc:.4f}"
+            f" fold {fold_dir.name} | epoch {epoch + 1}/{epochs} | lr {epoch_lr:.2e} | loss {epoch_loss:.4f} | dice {train_dice:.4f} | acc {train_acc:.4f}{val_text} | {train_time:.0f}s train, {time.time() - start:.0f}s total"
         )
 
         if mlrun is not None:
@@ -239,7 +288,21 @@ def train_one_fold(
             mlrun.log_metric(f"fold_{fold_idx}_train_loss", epoch_loss, step=epoch)
             mlrun.log_metric(f"fold_{fold_idx}_train_dice", train_dice, step=epoch)
             mlrun.log_metric(f"fold_{fold_idx}_train_acc", train_acc, step=epoch)
-    return head, detector
+
+    if best_state is not None:
+        head.load_state_dict(best_state)
+        print(
+            f" fold {fold_dir.name} | selected epoch {best_epoch} "
+            f"(val dice {best_val:.4f})"
+        )
+    if mlrun is not None:
+        mlrun.log_metric(f"fold_{fold_idx}_selected_epoch", best_epoch)
+    info = {
+        "selected_epoch": best_epoch,
+        "best_val_dice": best_val if best_state is not None else None,
+        "val_dice": val_history,
+    }
+    return head, detector, info
 
 
 @torch.no_grad()
@@ -476,6 +539,12 @@ def parse_args() -> argparse.Namespace:
         "above still win",
     )
     parser.add_argument(
+        "--select-on-val",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="keep the epoch with the best val Dice (default) or the last",
+    )
+    parser.add_argument(
         "--allow-fheo-leak",
         action="store_true",
         help="use FHEO params tuned on another fold (test images leak)",
@@ -571,7 +640,7 @@ def main() -> int:
             print(f"  fheo file: {fheo_params_path(args, fold)}")
         for name, value in hp.items():
             print(f"  {name}: {value} ({hp_source[name]})")
-        head, detector = train_one_fold(
+        head, detector, info = train_one_fold(
             fold_dir=fold_dir,
             weights=weights,
             cfg=cfg,
@@ -582,6 +651,7 @@ def main() -> int:
             mlrun=mlrun,
             fold_idx=fold,
             pos_weight=args.pos_weight,
+            select_on_val=args.select_on_val,
         )
 
         torch.save(head.state_dict(), args.output / f"head_fold{fold}.pth")
@@ -617,6 +687,9 @@ def main() -> int:
             "box_iou": box_iou,
             "box_iou_at_0.5": box_hit,
             "box_iou_n": len(r["box_ious"]),
+            "selected_epoch": info["selected_epoch"],
+            "best_val_dice": info["best_val_dice"],
+            "val_dice_per_epoch": info["val_dice"],
             "hyperparameters": hp,
             "hyperparameter_sources": hp_source,
         }
