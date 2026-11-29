@@ -360,6 +360,53 @@ def box_iou_summary(ious: list[float]) -> tuple[float, float]:
     return float(arr.mean()), float((arr >= 0.5).mean())
 
 
+TUNED_DEFAULTS = {
+    "lr": 1e-4,
+    "batch_size": 16,
+    "dropout": 0.0,
+    "embed_dim": HeadConfig.embed_dim,
+    "reduction": HeadConfig.reduction,
+}
+TUNED_TYPES = {
+    "lr": float,
+    "batch_size": int,
+    "dropout": float,
+    "embed_dim": int,
+    "reduction": int,
+}
+
+
+def resolve_hyperparameters(
+    args: argparse.Namespace,
+) -> tuple[dict, dict[str, str]]:
+    """
+    Decide each tunable hyperparameter and where it came from.
+
+    Precedence, highest first: an explicit command-line flag, then the FHEO
+    best_params.json given with --fheo-params, then the built-in default
+    (the paper's lr 1e-4 and batch 16, HeadConfig for the rest). A flag
+    beats the file so a single run can still override one tuned value.
+    """
+    fheo = {}
+    if args.fheo_params is not None:
+        if not args.fheo_params.exists():
+            raise SystemExit(f"FHEO params not found: {args.fheo_params}")
+        data = json.loads(args.fheo_params.read_text())
+        fheo = data.get("best_params", data)
+
+    values, sources = {}, {}
+    for name, default in TUNED_DEFAULTS.items():
+        cli = getattr(args, name)
+        if cli is not None:
+            values[name], sources[name] = cli, "flag"
+        elif name in fheo:
+            values[name], sources[name] = fheo[name], "fheo"
+        else:
+            values[name], sources[name] = default, "default"
+        values[name] = TUNED_TYPES[name](values[name])
+    return values, sources
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Training the relational head across folds, frozen two-stage."
@@ -377,9 +424,33 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output", type=Path, default=Path("runs/relational_head"))
     parser.add_argument("--n-folds", type=int, default=5)
     parser.add_argument("--epochs", type=int, default=50)
-    parser.add_argument("--batch-size", type=int, default=16)
+    # Tunable hyperparameters default to None so an explicit flag can be told
+    # apart from the default; resolve_hyperparameters fills them in.
     parser.add_argument(
-        "--lr", type=float, default=1e-4, help="peak lr, cosine-annealed"
+        "--batch-size", type=int, default=None, help="default 16 (paper)"
+    )
+    parser.add_argument(
+        "--lr",
+        type=float,
+        default=None,
+        help="peak lr, cosine-annealed; default 1e-4 (paper)",
+    )
+    parser.add_argument("--dropout", type=float, default=None, help="default 0.0")
+    parser.add_argument(
+        "--embed-dim", type=int, default=None, help="head embedding width; default 128"
+    )
+    parser.add_argument(
+        "--reduction",
+        type=int,
+        default=None,
+        help="default 4; recorded only, the head does not use it yet",
+    )
+    parser.add_argument(
+        "--fheo-params",
+        type=Path,
+        default=None,
+        help="FHEO best_params.json; its values replace the defaults, "
+        "explicit flags above still win",
     )
     parser.add_argument(
         "--pos-weight",
@@ -410,8 +481,21 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    cfg = HeadConfig(image_size=args.image_size)
+    hp, hp_source = resolve_hyperparameters(args)
+    args.lr, args.batch_size = hp["lr"], hp["batch_size"]
+    cfg = HeadConfig(
+        image_size=args.image_size,
+        embed_dim=hp["embed_dim"],
+        reduction=hp["reduction"],
+        dropout=hp["dropout"],
+    )
     args.output.mkdir(parents=True, exist_ok=True)
+
+    print("hyperparameters (source: flag > fheo > default)")
+    if args.fheo_params is not None:
+        print(f"  fheo file: {args.fheo_params}")
+    for name, value in hp.items():
+        print(f"  {name}: {value} ({hp_source[name]})")
 
     mlrun = MLflowRun(
         enabled=not args.no_mlflow,
@@ -432,6 +516,9 @@ def main() -> int:
             "reduction": cfg.reduction,
             "dilation": cfg.dilation,
             "use_bilra_in_head": cfg.use_bilra_in_head,
+            "dropout": cfg.dropout,
+            "fheo_params": str(args.fheo_params) if args.fheo_params else "",
+            **{f"{k}_source": v for k, v in hp_source.items()},
         }
     )
 

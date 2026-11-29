@@ -64,8 +64,9 @@ stages:
       - runs/segment_cv
 
   train_head:
-    cmd: python src/models/train.py --folds-root outputs/ultralytics_folds --detector-project runs/segment_cv --output runs/relational_head --epochs 50 --batch-size 16 --lr 1e-4 --pos-weight 55 --image-size 512
+    cmd: python src/models/train.py --folds-root outputs/ultralytics_folds --detector-project runs/segment_cv --output runs/relational_head --epochs 50 --pos-weight 55 --image-size 512 --fheo-params outputs/fheo/best_params.json
     deps:
+      - outputs/fheo/best_params.json
       - outputs/ultralytics_folds
       - runs/segment_cv
       - src/models/train.py
