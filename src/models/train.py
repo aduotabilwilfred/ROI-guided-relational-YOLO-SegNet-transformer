@@ -99,6 +99,29 @@ class FoldImageDataset(Dataset):
             cv2.fillPoly(mask, [pts], 1)
         return mask
 
+    def _first_polygon_box(self, label_path: Path, mask: np.ndarray) -> np.ndarray:
+        """
+        Ground-truth box for box IoU: bounds of the first polygon, normalised xyxy.
+
+        Same rule as the Eastwood branch (train_yoloseg.FoldDataset._targets):
+        the first polygon with a non-empty clipped box, and only when the
+        mask is non-empty. Returns zeros when there is no such box.
+        """
+        box = np.zeros(4, dtype=np.float32)
+        if not label_path.exists() or not mask.any():
+            return box
+        for line in label_path.read_text().splitlines():
+            parts = line.split()
+            if len(parts) < 7:
+                continue
+            coords = np.array([float(v) for v in parts[1:]], dtype=np.float64)
+            pts = coords.reshape(-1, 2) * self.size
+            x1, y1 = np.clip(pts.min(axis=0), 0, self.size)
+            x2, y2 = np.clip(pts.max(axis=0), 0, self.size)
+            if x2 > x1 and y2 > y1:
+                return np.array([x1, y1, x2, y2], dtype=np.float32) / self.size
+        return box
+
     def __getitem__(self, index: int) -> dict:
         """
         YOLOv8's first conv expects 3 channels so the single
@@ -108,11 +131,15 @@ class FoldImageDataset(Dataset):
         img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
         img = cv2.resize(img, (self.size, self.size))
         rgb = np.repeat(img[None], 3, axis=0).astype(np.float32) / 255.0
-        mask = self._mask_from_labels(self.labels_dir / f"{path.stem}.txt")
+        label_path = self.labels_dir / f"{path.stem}.txt"
+        mask = self._mask_from_labels(label_path)
+        gt_box = self._first_polygon_box(label_path, mask)
         return {
             "image": torch.from_numpy(rgb),
             "mask": torch.from_numpy(mask).float(),
             "path": str(path),
+            "gt_box": torch.from_numpy(gt_box),
+            "has_box": bool(gt_box[2] > gt_box[0]),
         }
 
 
@@ -121,7 +148,20 @@ def collate(batch: list[dict]) -> dict:
         "image": torch.stack([b["image"] for b in batch]),
         "mask": torch.stack([b["mask"] for b in batch]),
         "path": [b["path"] for b in batch],
+        "gt_box": torch.stack([b["gt_box"] for b in batch]),
+        "has_box": torch.tensor([b["has_box"] for b in batch], dtype=torch.bool),
     }
+
+
+def box_iou_xyxy(a: torch.Tensor, b: torch.Tensor) -> float:
+    """IoU of two (4,) xyxy boxes."""
+    ix = (torch.minimum(a[2], b[2]) - torch.maximum(a[0], b[0])).clamp(min=0)
+    iy = (torch.minimum(a[3], b[3]) - torch.maximum(a[1], b[1])).clamp(min=0)
+    inter = ix * iy
+    area_a = (a[2] - a[0]).clamp(min=0) * (a[3] - a[1]).clamp(min=0)
+    area_b = (b[2] - b[0]).clamp(min=0) * (b[3] - b[1]).clamp(min=0)
+    union = area_a + area_b - inter
+    return float(inter / union) if union > 0 else 0.0
 
 
 def train_one_fold(
@@ -203,6 +243,80 @@ def train_one_fold(
 
 
 @torch.no_grad()
+def evaluate_fold(
+    head,
+    detector,
+    fold_dir: Path,
+    cfg: HeadConfig,
+    device: str,
+    batch_size: int,
+    presence_min_pixels: int = 20,
+    role: str = "test",
+    pos_weight: float = 1.0,
+) -> dict:
+    """
+    Evaluate the head and, as a baseline, the frozen detector on one split.
+
+    One predict call per batch gives both the boxes the head uses and the
+    detector's own merged masks, so the baseline costs no extra inference.
+    Returns pixel counts for pooled Dice, image-level counts for the
+    mask-derived accuracy (predicted area > presence_min_pixels vs
+    non-empty ground truth) for head and detector, the mean loss, and one
+    box IoU per ground-truth tumour image (top-confidence detector box vs
+    the first polygon's box; 0.0 when the detector finds no box).
+    """
+    head.eval()
+    ds = FoldImageDataset(fold_dir, role, cfg.image_size)
+    loader = DataLoader(ds, batch_size=batch_size, collate_fn=collate, shuffle=False)
+
+    out = dict.fromkeys(
+        ("inter", "pred_area", "gt_area", "correct", "total"), 0
+    ) | dict.fromkeys(("det_inter", "det_pred_area", "det_correct"), 0)
+    running_loss = 0.0
+    box_ious: list[float] = []
+
+    for batch in loader:
+        images = batch["image"].to(device)
+        targets = batch["mask"].unsqueeze(1).to(device)
+
+        feats = detector.extract_features(images)
+        dets = detector.detect(batch["path"], mask_size=cfg.image_size)
+        logits = head(feats, dets.boxes)
+        loss = seg_objective(logits, targets, pos_weight)
+        running_loss += loss.item()
+        pred = (logits.sigmoid() > 0.5).float()
+
+        out["inter"] += int((pred * targets).sum().item())
+        out["pred_area"] += int(pred.sum().item())
+        out["gt_area"] += int(targets.sum().item())
+
+        gt_area_per_image = targets.flatten(1).sum(dim=1)
+        actual_has_tumour = gt_area_per_image > 0
+        pred_has_tumour = pred.flatten(1).sum(dim=1) > presence_min_pixels
+        out["correct"] += int((pred_has_tumour == actual_has_tumour).sum().item())
+        out["total"] += targets.shape[0]
+
+        # Detector baseline on the same images, same rules.
+        det = torch.from_numpy(np.stack(dets.masks)).float().unsqueeze(1).to(device)
+        out["det_inter"] += int((det * targets).sum().item())
+        out["det_pred_area"] += int(det.sum().item())
+        det_has_tumour = det.flatten(1).sum(dim=1) > presence_min_pixels
+        out["det_correct"] += int((det_has_tumour == actual_has_tumour).sum().item())
+
+        for i in range(targets.shape[0]):
+            if not batch["has_box"][i]:
+                continue
+            boxes = dets.boxes[i]
+            if boxes.shape[0] == 0:
+                box_ious.append(0.0)
+            else:
+                box_ious.append(box_iou_xyxy(boxes[0], batch["gt_box"][i]))
+
+    out["loss"] = running_loss / len(loader)
+    out["box_ious"] = box_ious
+    return out
+
+
 def accumulate_fold_dice(
     head,
     detector,
@@ -217,38 +331,33 @@ def accumulate_fold_dice(
     """
     Return (intersection, pred_area, gt_area, test_loss, correct, total) over a fold's test images
     """
+    r = evaluate_fold(
+        head,
+        detector,
+        fold_dir,
+        cfg,
+        device,
+        batch_size,
+        presence_min_pixels=presence_min_pixels,
+        role=role,
+        pos_weight=pos_weight,
+    )
+    return (
+        r["inter"],
+        r["pred_area"],
+        r["gt_area"],
+        r["loss"],
+        r["correct"],
+        r["total"],
+    )
 
-    head.eval()
-    ds = FoldImageDataset(fold_dir, role, cfg.image_size)
-    loader = DataLoader(ds, batch_size=batch_size, collate_fn=collate, shuffle=False)
 
-    inter = pred_area = gt_area = 0
-    running_loss = 0.0
-    correct = total = 0
-
-    for batch in loader:
-        images = batch["image"].to(device)
-        targets = batch["mask"].unsqueeze(1).to(device)
-
-        feats = detector.extract_features(images)
-        boxes = detector.detect_boxes(batch["path"])
-        logits = head(feats, boxes)
-        loss = seg_objective(logits, targets, pos_weight)
-        running_loss += loss.item()
-        pred = (logits.sigmoid() > 0.5).float()
-
-        inter += int((pred * targets).sum().item())
-        pred_area += int(pred.sum().item())
-        gt_area += int(targets.sum().item())
-
-        pred_area_per_image = pred.flatten(1).sum(dim=1)
-        gt_area_per_image = targets.flatten(1).sum(dim=1)
-        pred_has_tumour = pred_area_per_image > presence_min_pixels
-        actual_has_tumour = gt_area_per_image > 0
-        correct += int((pred_has_tumour == actual_has_tumour).sum().item())
-        total += targets.shape[0]
-
-    return inter, pred_area, gt_area, running_loss / len(loader), correct, total
+def box_iou_summary(ious: list[float]) -> tuple[float, float]:
+    """Mean IoU and the fraction with IoU >= 0.5; (0, 0) for an empty list."""
+    if not ious:
+        return 0.0, 0.0
+    arr = np.asarray(ious, dtype=np.float64)
+    return float(arr.mean()), float((arr >= 0.5).mean())
 
 
 def parse_args() -> argparse.Namespace:
@@ -328,6 +437,8 @@ def main() -> int:
 
     total_inter = total_pred = total_gt = 0
     total_correct = total_pixels = 0
+    total_det_inter = total_det_pred = total_det_correct = 0
+    all_box_ious: list[float] = []
     eps = 1e-7
     per_fold = {}
 
@@ -355,7 +466,7 @@ def main() -> int:
 
         torch.save(head.state_dict(), args.output / f"head_fold{fold}.pth")
 
-        inter, pred, gt, test_loss, test_correct, test_total = accumulate_fold_dice(
+        r = evaluate_fold(
             head=head,
             detector=detector,
             fold_dir=fold_dir,
@@ -364,9 +475,14 @@ def main() -> int:
             batch_size=args.batch_size,
             pos_weight=args.pos_weight,
         )
+        inter, pred, gt = r["inter"], r["pred_area"], r["gt_area"]
+        test_loss, test_correct, test_total = r["loss"], r["correct"], r["total"]
 
         fold_dice = (2 * inter + eps) / (pred + gt + eps)
         test_acc = test_correct / test_total if test_total > 0 else 0.0
+        det_dice = (2 * r["det_inter"] + eps) / (r["det_pred_area"] + gt + eps)
+        det_acc = r["det_correct"] / test_total if test_total > 0 else 0.0
+        box_iou, box_hit = box_iou_summary(r["box_ious"])
         per_fold[fold] = {
             "dice": fold_dice,
             "acc": test_acc,
@@ -374,31 +490,75 @@ def main() -> int:
             "pred_area": pred,
             "gt_area": gt,
             "test_loss": test_loss,
+            "detector_dice": det_dice,
+            "detector_acc": det_acc,
+            "detector_intersection": r["det_inter"],
+            "detector_pred_area": r["det_pred_area"],
+            "box_iou": box_iou,
+            "box_iou_at_0.5": box_hit,
+            "box_iou_n": len(r["box_ious"]),
         }
         print(
-            f" fold {fold} test loss {test_loss:.4f} | dice {fold_dice:.4f} | acc {test_acc:.4f}"
+            f" fold {fold} test loss {test_loss:.4f}\n"
+            f"   head     | dice {fold_dice:.4f} | acc (mask-derived) {test_acc:.4f}\n"
+            f"   detector | dice {det_dice:.4f} | acc (mask-derived) {det_acc:.4f}\n"
+            f"   detector box IoU {box_iou:.4f} | IoU>=0.5 {box_hit:.4f} "
+            f"(n={len(r['box_ious'])} tumour images)"
         )
 
         mlrun.log_metric(f"fold_{fold}_test_loss", test_loss, step=args.epochs)
         mlrun.log_metric(f"fold_{fold}_test_dice", fold_dice, step=args.epochs)
         mlrun.log_metric(f"fold_{fold}_test_acc", test_acc, step=args.epochs)
+        mlrun.log_metric(f"fold_{fold}_detector_dice", det_dice, step=args.epochs)
+        mlrun.log_metric(f"fold_{fold}_detector_acc", det_acc, step=args.epochs)
+        mlrun.log_metric(f"fold_{fold}_test_box_iou", box_iou, step=args.epochs)
+        mlrun.log_metric(f"fold_{fold}_test_box_iou_at_0.5", box_hit, step=args.epochs)
 
         total_inter += inter
         total_pred += pred
         total_gt += gt
         total_correct += test_correct
         total_pixels += test_total
+        total_det_inter += r["det_inter"]
+        total_det_pred += r["det_pred_area"]
+        total_det_correct += r["det_correct"]
+        all_box_ious.extend(r["box_ious"])
 
     pooled = (2 * total_inter + eps) / (total_pred + total_gt + eps)
     pooled_acc = total_correct / total_pixels if total_pixels > 0 else 0.0
-    report = {"pooled_dice": pooled, "pooled_acc": pooled_acc, "per_fold": per_fold}
+    det_pooled = (2 * total_det_inter + eps) / (total_det_pred + total_gt + eps)
+    det_pooled_acc = total_det_correct / total_pixels if total_pixels > 0 else 0.0
+    pooled_box_iou, pooled_box_hit = box_iou_summary(all_box_ious)
+    report = {
+        "pooled_dice": pooled,
+        "pooled_acc": pooled_acc,
+        "pooled_detector_dice": det_pooled,
+        "pooled_detector_acc": det_pooled_acc,
+        "pooled_box_iou": pooled_box_iou,
+        "pooled_box_iou_at_0.5": pooled_box_hit,
+        "pooled_box_iou_n": len(all_box_ious),
+        "notes": {
+            "acc": "mask-derived: predicted area > 20 px vs non-empty ground truth",
+            "box_iou": "top-confidence detector box vs first-polygon box, "
+            "tumour images only; 0.0 when the detector finds no box",
+        },
+        "per_fold": per_fold,
+    }
     (args.output / "pooled_metrics.json").write_text(json.dumps(report, indent=2))
     mlrun.log_metric("pooled_dice", pooled)
     mlrun.log_metric("pooled_acc", pooled_acc)
+    mlrun.log_metric("pooled_detector_dice", det_pooled)
+    mlrun.log_metric("pooled_detector_acc", det_pooled_acc)
+    mlrun.log_metric("pooled_box_iou", pooled_box_iou)
+    mlrun.log_metric("pooled_box_iou_at_0.5", pooled_box_hit)
     mlrun.end()
 
     print(
-        f"\npooled Dice over all test folds: {pooled:.4f} | pooled Acc: {pooled_acc:.4f}"
+        f"\npooled over all test folds\n"
+        f"  head     | dice {pooled:.4f} | acc (mask-derived) {pooled_acc:.4f}\n"
+        f"  detector | dice {det_pooled:.4f} | acc (mask-derived) {det_pooled_acc:.4f}\n"
+        f"  detector box IoU {pooled_box_iou:.4f} | IoU>=0.5 {pooled_box_hit:.4f} "
+        f"(n={len(all_box_ious)} tumour images)"
     )
     print(f"metrics written to {args.output / 'pooled_metrics.json'}")
     return 0

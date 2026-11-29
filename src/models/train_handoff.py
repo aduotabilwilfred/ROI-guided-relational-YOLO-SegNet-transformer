@@ -1,7 +1,44 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
 import torch
 from torch import nn
+
+
+@dataclass
+class Detections:
+    """
+    One predict call's output for a batch of images.
+
+    boxes  : per image (N_i, 4) normalised xyxy, highest confidence first.
+    scores : per image (N_i,) confidences, same order as boxes.
+    masks  : per image binary (size, size) uint8 union of the instance masks.
+    """
+
+    boxes: list[torch.Tensor]
+    scores: list[torch.Tensor]
+    masks: list[np.ndarray]
+
+
+def merged_mask(result, size: int) -> np.ndarray:
+    """
+    Union of a result's instance masks as one binary (size, size) mask.
+
+    With retina_masks=True the masks are in the image file's own frame; the
+    fold images are already letterboxed to size x size, so no resize happens
+    there. Any other image size is resized with nearest neighbour, the same
+    way FoldImageDataset resizes the image the head sees.
+    """
+    if result.masks is None or len(result.masks) == 0:
+        return np.zeros((size, size), dtype=np.uint8)
+    data = result.masks.data.cpu().numpy()  # (n, h, w)
+    union = (data.sum(axis=0) > 0).astype(np.uint8)
+    if union.shape != (size, size):
+        union = cv2.resize(union, (size, size), interpolation=cv2.INTER_NEAREST)
+    return union
 
 
 def _find_segment_source_layers(model: nn.Module) -> list[int]:
@@ -60,23 +97,52 @@ class FrozenYOLOFeatures(nn.Module):
         return [self._feats[idx] for idx in self.source_layers]
 
     @torch.no_grad()
+    def detect(
+        self, image_paths: list[str], mask_size: int | None = None
+    ) -> Detections:
+        """
+        Run Ultralytics predict once and return boxes, scores and merged masks.
+
+        Uses Ultralytics predict, which handles letterboxing and NMS. Boxes are
+        per-image normalised xyxy, sorted by descending confidence; (0, 4) when
+        nothing is detected. retina_masks=True makes Ultralytics return masks
+        in the frame of the image file itself, not of its internal letterboxed
+        input tensor, so they align with the fold's labels. Each image's
+        instance masks are merged into one binary (mask_size, mask_size) mask
+        (all zero when nothing is detected).
+        """
+        size = mask_size or self.imgsz
+        results = self.yolo.predict(
+            image_paths,
+            imgsz=self.imgsz,
+            conf=self.conf,
+            retina_masks=True,
+            verbose=False,
+        )
+        boxes, scores, masks = [], [], []
+        for r in results:
+            if r.boxes is None or len(r.boxes) == 0:
+                boxes.append(torch.zeros(0, 4))
+                scores.append(torch.zeros(0))
+                masks.append(np.zeros((size, size), dtype=np.uint8))
+                continue
+            conf = r.boxes.conf.cpu()
+            order = conf.argsort(descending=True)
+            boxes.append(r.boxes.xyxyn.cpu()[order])  # normalised xyxy
+            scores.append(conf[order])
+            masks.append(merged_mask(r, size))
+        return Detections(boxes=boxes, scores=scores, masks=masks)
+
+    @torch.no_grad()
     def detect_boxes(self, image_paths: list[str]) -> list[torch.Tensor]:
         """
         Return per-image normalised xyxy boxes from the frozen detector.
 
-        Uses Ultralytics predict, which handles letterboxing and NMS.
         Each entry is (N_i, 4) in [0, 1]; empty (0, 4) when nothing is detected.
+        Same predict call as detect(), so training and evaluation see the
+        same boxes.
         """
-        results = self.yolo.predict(
-            image_paths, imgsz=self.imgsz, conf=self.conf, verbose=False
-        )
-        boxes = []
-        for r in results:
-            if r.boxes is None or len(r.boxes) == 0:
-                boxes.append(torch.zeros(0, 4))
-            else:
-                boxes.append(r.boxes.xyxyn.cpu())  # normalised xyxy
-        return boxes
+        return self.detect(image_paths).boxes
 
     @torch.no_grad()
     def forward(
