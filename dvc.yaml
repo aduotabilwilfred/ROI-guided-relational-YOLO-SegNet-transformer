@@ -83,7 +83,7 @@ stages:
       - runs/relational_head
 
   tune_fheo:
-    cmd: python src/models/fheo.py --fold-dir outputs/ultralytics_folds/fold_0 --weights runs/segment_cv/fold_0/weights/best.pt --output outputs/fheo/best_params.json --population 8 --iterations 10 --eval-epochs 10 --device cuda
+    cmd: python src/models/fheo.py --fold-dir outputs/ultralytics_folds/fold_0 --weights runs/segment_cv/fold_0/weights/best.pt --output outputs/fheo/best_params.json --population 8 --iterations 10 --eval-epochs 10 --pos-weight 55 --device cuda
     deps:
       - outputs/ultralytics_folds/fold_0
       - runs/segment_cv/fold_0/weights/best.pt

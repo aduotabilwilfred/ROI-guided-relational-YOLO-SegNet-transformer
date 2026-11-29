@@ -174,6 +174,7 @@ def tune_relational_head(
     eval_epochs: int = 10,
     cfg: FHEOConfig = None,
     space: SearchSpace = None,
+    pos_weight: float = 55.0,
 ) -> FHEOResult:
     """
     Run FHEO with training-based fitness on one fold.
@@ -181,7 +182,9 @@ def tune_relational_head(
     The fitness of a candidate is: build the head with the candidate's
     hyperparameters, train it for eval_epochs on this fold, return the fold's
     validation Dice. Reduced epochs keep each evaluation affordable; the winner
-    is then trained fully by the normal training loop.
+    is then trained fully by the normal training loop. pos_weight must match
+    the final run's (train.py --pos-weight) so candidates are ranked under the
+    same segmentation objective.
 
     This wraps the real training, so it needs a GPU and materialised fold data.
     The optimiser engine itself (FHEO class) is tested independently against
@@ -208,6 +211,7 @@ def tune_relational_head(
             epochs=eval_epochs,
             batch_size=int(params["batch_size"]),
             lr=float(params["lr"]),
+            pos_weight=pos_weight,
         )
         inter, pred, gt, _test_loss, _correct, _total = accumulate_fold_dice(
             head,
@@ -217,6 +221,7 @@ def tune_relational_head(
             device,
             batch_size=int(params["batch_size"]),
             role="val",
+            pos_weight=pos_weight,
         )
         return (2 * inter + 1e-7) / (pred + gt + 1e-7)
 
@@ -257,6 +262,12 @@ def parse_args():
     )
     parser.add_argument("--iterations", type=int, default=10, help="FHEO iterations")
     parser.add_argument("--image-size", type=int, default=512)
+    parser.add_argument(
+        "--pos-weight",
+        type=float,
+        default=55.0,
+        help="BCE weight on tumour pixels; must match train.py's --pos-weight",
+    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -282,6 +293,7 @@ def main():
         device=args.device,
         eval_epochs=args.eval_epochs,
         cfg=fheo_cfg,
+        pos_weight=args.pos_weight,
     )
 
     out = Path(args.output)
@@ -291,6 +303,7 @@ def main():
             {
                 "best_params": result.best_params,
                 "best_fitness": result.best_fitness,
+                "pos_weight": args.pos_weight,
                 "history": result.history,
             },
             indent=2,
