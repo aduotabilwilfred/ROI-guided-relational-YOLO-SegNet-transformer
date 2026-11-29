@@ -365,14 +365,12 @@ TUNED_DEFAULTS = {
     "batch_size": 16,
     "dropout": 0.0,
     "embed_dim": HeadConfig.embed_dim,
-    "reduction": HeadConfig.reduction,
 }
 TUNED_TYPES = {
     "lr": float,
     "batch_size": int,
     "dropout": float,
     "embed_dim": int,
-    "reduction": int,
 }
 
 
@@ -384,7 +382,8 @@ def resolve_hyperparameters(
 
     Precedence, highest first: an explicit command-line flag, then the FHEO
     best_params.json given with --fheo-params, then the built-in default
-    (the paper's lr 1e-4 and batch 16, HeadConfig for the rest). A flag
+    (the paper's lr 1e-4 and batch 16, HeadConfig's embed_dim, dropout
+    0.0). A flag
     beats the file so a single run can still override one tuned value.
     """
     fheo = {}
@@ -393,6 +392,9 @@ def resolve_hyperparameters(
             raise SystemExit(f"FHEO params not found: {args.fheo_params}")
         data = json.loads(args.fheo_params.read_text())
         fheo = data.get("best_params", data)
+        ignored = sorted(set(fheo) - set(TUNED_DEFAULTS))
+        if ignored:
+            print(f"ignoring FHEO keys the head does not use: {ignored}")
 
     values, sources = {}, {}
     for name, default in TUNED_DEFAULTS.items():
@@ -440,12 +442,6 @@ def parse_args() -> argparse.Namespace:
         "--embed-dim", type=int, default=None, help="head embedding width; default 128"
     )
     parser.add_argument(
-        "--reduction",
-        type=int,
-        default=None,
-        help="default 4; recorded only, the head does not use it yet",
-    )
-    parser.add_argument(
         "--fheo-params",
         type=Path,
         default=None,
@@ -486,7 +482,6 @@ def main() -> int:
     cfg = HeadConfig(
         image_size=args.image_size,
         embed_dim=hp["embed_dim"],
-        reduction=hp["reduction"],
         dropout=hp["dropout"],
     )
     args.output.mkdir(parents=True, exist_ok=True)
@@ -513,7 +508,6 @@ def main() -> int:
             "n_folds": args.n_folds,
             "embed_dim": cfg.embed_dim,
             "num_heads": cfg.num_heads,
-            "reduction": cfg.reduction,
             "dilation": cfg.dilation,
             "use_bilra_in_head": cfg.use_bilra_in_head,
             "dropout": cfg.dropout,

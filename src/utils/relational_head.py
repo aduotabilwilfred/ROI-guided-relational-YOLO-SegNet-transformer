@@ -17,7 +17,9 @@ class HeadConfig:
     backbone_channels: tuple = (64, 128, 256)  # P3, P4, P5 (nano YOLOv8)
     embed_dim: int = 128
     num_heads: int = 8
-    reduction: int = 4  # segformer efficient-attention (tunable)
+    # Unused: no module reads it (efficient_attention is not part of the
+    # head), so it is not tuned or logged.
+    reduction: int = 4
     dilation: float = 1.5  # f_w ring factor
     n_regions: int = 4  # BiLRA region grid
     top_k: int = 4  # BiLRA routing top_k

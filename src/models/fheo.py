@@ -52,7 +52,8 @@ class SearchSpace:
 def default_search_space() -> SearchSpace:
     """
     The paper's stated FHEO search ranges (Eqs. text): lr 1e-5..1e-2,
-    batch 8..32, dropout 0.1..0.5, embedding dim 128..512, plus reduction.
+    batch 8..32, dropout 0.1..0.5, embedding dim 128..512. These four are
+    the whole search; the head has no other tunable part.
     """
     return SearchSpace(
         [
@@ -61,7 +62,6 @@ def default_search_space() -> SearchSpace:
             Param("dropout", 0.1, 0.5),
             # Multiples of 8: the RTrB needs embed_dim divisible by num_heads.
             Param("embed_dim", 128, 512, is_int=True, multiple_of=8),
-            Param("reduction", 1, 8, is_int=True),
         ]
     )
 
@@ -200,7 +200,6 @@ def tune_relational_head(
         cfg_candidate = replace(
             base_cfg,
             embed_dim=int(params["embed_dim"]),
-            reduction=int(params["reduction"]),
             dropout=float(params["dropout"]),
         )
         head, detector = train_one_fold(
