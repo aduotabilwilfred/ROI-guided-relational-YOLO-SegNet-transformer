@@ -497,6 +497,9 @@ class TunicateSwarmOptimizer:
 FITNESS_PSEUDO_GT = "pseudo_gt"
 FITNESS_SYNTHETIC = "synthetic"
 FITNESS_BLIND = "blind"
+# SNR plus edge preservation, both against the NLM pseudo-ground-truth.
+FITNESS_SNR_EDGE = "snr_edge"
+FITNESS_MODES = (FITNESS_SNR_EDGE, FITNESS_PSEUDO_GT, FITNESS_SYNTHETIC, FITNESS_BLIND)
 
 
 def build_pseudo_ground_truth(
@@ -537,11 +540,14 @@ class OSGDFObjective:
     Parameters
     ----------
     images : list of 2D float arrays in [0, 1] - the calibration subset.
-    fitness : FITNESS_PSEUDO_GT, FITNESS_SYNTHETIC or FITNESS_BLIND.
+    fitness : FITNESS_SNR_EDGE, FITNESS_PSEUDO_GT, FITNESS_SYNTHETIC or
+        FITNESS_BLIND.
     noise_sigma : measured noise level in [0, 1] units, used to calibrate the
         pseudo-GT denoiser strength or the synthetic noise level. If None, it
         is estimated from the calibration images themselves.
     ssim_weight : weight of the SSIM guard term in FITNESS_BLIND mode.
+    edge_weight : weight of the edge term in FITNESS_SNR_EDGE mode; the SNR
+        term gets 1 - edge_weight.
     filter_mode : "2d" or "separable".
     """
 
@@ -551,6 +557,7 @@ class OSGDFObjective:
     ssim_weight: float = 20.0
     filter_mode: str = "2d"
     seed: int = 42
+    edge_weight: float = 0.5
 
     def __post_init__(self):
         if not self.images:
@@ -561,7 +568,10 @@ class OSGDFObjective:
         self.references: list[np.ndarray] | None = None
         self.noisy_images: list[np.ndarray] | None = None
 
-        if self.fitness == FITNESS_PSEUDO_GT:
+        self._raw_terms: dict[tuple[int, int], tuple[float, float]] = {}
+        self._term_ranges: tuple[float, float, float, float] | None = None
+
+        if self.fitness in (FITNESS_PSEUDO_GT, FITNESS_SNR_EDGE):
             if self.noise_sigma is None:
                 sigmas = [estimate_noise_sigma(im) for im in self.images]
                 self.noise_sigma = max(float(np.median(sigmas)), 1e-3)
@@ -609,7 +619,54 @@ class OSGDFObjective:
         self.real_evaluations += 1
         return score
 
+    def _snr_edge_terms(self, window: int, order: int) -> tuple[float, float]:
+        """Mean (SNR dB, edge preservation index) against the pseudo-truth."""
+        key = (window, canonical_poly_order(order))
+        if key not in self._raw_terms:
+            snrs, edges = [], []
+            for image, reference in zip(self.images, self.references):
+                filtered = apply_sg_filter(image, window, order, mode=self.filter_mode)
+                snrs.append(snr_reference(reference, filtered))
+                edges.append(edge_preservation_index(reference, filtered))
+            self._raw_terms[key] = (float(np.mean(snrs)), float(np.mean(edges)))
+        return self._raw_terms[key]
+
+    def _snr_edge_score(self, window: int, order: int) -> float:
+        """
+        Weighted sum of SNR and edge preservation, each min-max scaled to
+        [0, 1] over the whole (small, discrete) search grid.
+
+        Both terms are measured against the NLM pseudo-ground-truth, not the
+        raw image: against the raw image the edge index is 1.0 for no
+        filtering at all and only falls as smoothing grows, while against the
+        pseudo-truth both terms penalise leftover noise and over-smoothing.
+        Scaling over the grid puts dB and a correlation on the same footing,
+        so neither dominates. The paper names both goals but gives no
+        weighting, so they are weighted equally by default.
+        """
+        if self._term_ranges is None:
+            terms = [
+                self._snr_edge_terms(w, o)
+                for w in range(int(WINDOW_BOUNDS[0]), int(WINDOW_BOUNDS[1]) + 1, 2)
+                for o in range(int(POLY_BOUNDS[0]), int(POLY_BOUNDS[1]) + 1)
+            ]
+            snrs, edges = zip(*terms)
+            self._term_ranges = (min(snrs), max(snrs), min(edges), max(edges))
+        s_lo, s_hi, e_lo, e_hi = self._term_ranges
+        snr, edge = self._snr_edge_terms(window, order)
+        snr_n = (snr - s_lo) / (s_hi - s_lo) if s_hi > s_lo else 1.0
+        edge_n = (edge - e_lo) / (e_hi - e_lo) if e_hi > e_lo else 1.0
+        return float((1.0 - self.edge_weight) * snr_n + self.edge_weight * edge_n)
+
+    def score_terms(self, window: int, order: int) -> dict:
+        """Raw SNR and edge terms for one filter (FITNESS_SNR_EDGE only)."""
+        snr, edge = self._snr_edge_terms(window, order)
+        return {"snr_db": snr, "edge_preservation": edge}
+
     def _score(self, window: int, order: int) -> float:
+        if self.fitness == FITNESS_SNR_EDGE:
+            return self._snr_edge_score(window, order)
+
         if self.fitness == FITNESS_PSEUDO_GT:
             # Filter the REAL noisy image; score against the NLM pseudo-truth.
             scores = [
@@ -704,6 +761,7 @@ def optimize_sg_parameters(
     seed: int | None = 42,
     verbose: bool = True,
     verify_with_grid: bool = True,
+    edge_weight: float = 0.5,
 ) -> dict:
     """Run TSO to find the best (window_size, poly_order) for a set of images.
 
@@ -718,6 +776,7 @@ def optimize_sg_parameters(
         ssim_weight=ssim_weight,
         filter_mode=filter_mode,
         seed=42 if seed is None else int(seed),
+        edge_weight=edge_weight,
     )
 
     optimizer = TunicateSwarmOptimizer(
@@ -762,6 +821,8 @@ def optimize_sg_parameters(
         ),
         "history": optimizer.history.to_dict(),
     }
+    if fitness == FITNESS_SNR_EDGE:
+        result["edge_weight"] = float(edge_weight)
 
     if verify_with_grid:
         (grid_window, grid_order), grid_fitness, grid_results = grid_search(

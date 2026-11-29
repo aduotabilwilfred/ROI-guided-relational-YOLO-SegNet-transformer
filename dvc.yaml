@@ -30,7 +30,7 @@ stages:
       - outputs/folds/cv_manifest.summary.json
 
   fold_calibration:
-    cmd: python src/data/fold_calibration.py --manifest outputs/folds/cv_manifest.csv --output outputs/folds/fold_params.json --target-size 512 --sample-size 40 --agents 25 --iters 60
+    cmd: python src/data/fold_calibration.py --manifest outputs/folds/cv_manifest.csv --output outputs/folds/fold_params.json --target-size 512 --sample-size 40 --agents 25 --iters 60 --fitness snr_edge
     deps:
       - outputs/folds/cv_manifest.csv
       - src/data/fold_calibration.py

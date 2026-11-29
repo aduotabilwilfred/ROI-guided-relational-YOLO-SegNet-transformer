@@ -10,7 +10,11 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cv2
 from make_folds import cv_roles, load_manifest
-from osgdf_preprocessing import optimize_sg_parameters
+from osgdf_preprocessing import (
+    FITNESS_MODES,
+    FITNESS_SNR_EDGE,
+    optimize_sg_parameters,
+)
 from prepare_dataset import Letterbox
 
 
@@ -42,6 +46,7 @@ def calibrate_fold(
     n_agents: int,
     n_iterations: int,
     seed: int,
+    fitness: str = FITNESS_SNR_EDGE,
 ) -> dict:
     """Calibrate OSGDF for one fold and return its parameter record.
 
@@ -67,6 +72,7 @@ def calibrate_fold(
         seed=seed + fold,
         verbose=False,
         verify_with_grid=True,
+        fitness=fitness,
     )
 
     return {
@@ -74,6 +80,7 @@ def calibrate_fold(
         "window_size": result["window_size"],
         "poly_order": result["poly_order"],
         "fitness": result["fitness"],
+        "fitness_mode": fitness,
         "n_training_images": len(train_paths),
         "n_calibration_images": len(calibration_paths),
         "target_size": target,
@@ -81,14 +88,27 @@ def calibrate_fold(
 
 
 def calibrate_all_folds(
-    manifest_path: Path, target: int, sample_size: int, n_agents: int, n_iterations: int
+    manifest_path: Path,
+    target: int,
+    sample_size: int,
+    n_agents: int,
+    n_iterations: int,
+    fitness: str = FITNESS_SNR_EDGE,
 ) -> dict:
     records, seed, n_folds = load_manifest(manifest_path)
 
     fold_params = []
     for fold in range(n_folds):
         params = calibrate_fold(
-            records, fold, n_folds, target, sample_size, n_agents, n_iterations, seed
+            records,
+            fold,
+            n_folds,
+            target,
+            sample_size,
+            n_agents,
+            n_iterations,
+            seed,
+            fitness,
         )
         fold_params.append(params)
         print(
@@ -103,6 +123,7 @@ def calibrate_all_folds(
         "seed": seed,
         "n_folds": n_folds,
         "target_size": target,
+        "fitness_mode": fitness,
         "folds": fold_params,
     }
 
@@ -132,6 +153,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--agents", type=int, default=25, help="TSO population size")
     parser.add_argument("--iters", type=int, default=60, help="TSO iterations")
+    parser.add_argument(
+        "--fitness",
+        choices=FITNESS_MODES,
+        default=FITNESS_SNR_EDGE,
+        help="TSO objective: snr_edge (SNR + edge preservation, the paper's "
+        "goals; default), pseudo_gt (SNR only, the previous default), "
+        "blind (no-reference SNR + SSIM), synthetic",
+    )
     return parser.parse_args()
 
 
@@ -143,7 +172,12 @@ def main() -> int:
         )
 
     result = calibrate_all_folds(
-        args.manifest, args.target_size, args.sample_size, args.agents, args.iters
+        args.manifest,
+        args.target_size,
+        args.sample_size,
+        args.agents,
+        args.iters,
+        args.fitness,
     )
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
