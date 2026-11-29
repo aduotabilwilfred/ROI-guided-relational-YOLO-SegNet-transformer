@@ -374,24 +374,50 @@ TUNED_TYPES = {
 }
 
 
+def fheo_params_path(args: argparse.Namespace, fold: int) -> Path | None:
+    """The FHEO file for this fold: --fheo-params with {fold} filled in."""
+    if args.fheo_params is None:
+        return None
+    return Path(str(args.fheo_params).format(fold=fold))
+
+
 def resolve_hyperparameters(
-    args: argparse.Namespace,
+    args: argparse.Namespace, fold: int = 0
 ) -> tuple[dict, dict[str, str]]:
     """
-    Decide each tunable hyperparameter and where it came from.
+    Decide each tunable hyperparameter for one fold and where it came from.
 
     Precedence, highest first: an explicit command-line flag, then the FHEO
     best_params.json given with --fheo-params, then the built-in default
     (the paper's lr 1e-4 and batch 16, HeadConfig's embed_dim, dropout
-    0.0). A flag
-    beats the file so a single run can still override one tuned value.
+    0.0). A flag beats the file so a single run can still override one
+    tuned value.
+
+    The FHEO file must have been tuned on this same fold (its train and val
+    subsets). Every other fold's train or val contains this fold's test
+    subset, so parameters tuned there have seen this fold's test images.
+    A mismatch, or an older file that does not record its fold, stops the
+    run unless --allow-fheo-leak is given.
     """
     fheo = {}
-    if args.fheo_params is not None:
-        if not args.fheo_params.exists():
-            raise SystemExit(f"FHEO params not found: {args.fheo_params}")
-        data = json.loads(args.fheo_params.read_text())
+    path = fheo_params_path(args, fold)
+    if path is not None:
+        if not path.exists():
+            raise SystemExit(f"FHEO params not found: {path}")
+        data = json.loads(path.read_text())
         fheo = data.get("best_params", data)
+        tuned_on = data.get("fold")
+        if tuned_on != f"fold_{fold}":
+            msg = (
+                f"{path} was tuned on {tuned_on or 'an unrecorded fold'}, not "
+                f"fold_{fold}: its train/val data include fold_{fold}'s test "
+                "images, so the test score would be optimistic. Tune each fold "
+                "on its own split (fheo.py --fold-dir .../fold_K) and pass "
+                "--fheo-params 'outputs/fheo/fold_{fold}/best_params.json'"
+            )
+            if not args.allow_fheo_leak:
+                raise SystemExit(msg)
+            print(f"WARNING (--allow-fheo-leak): {msg}")
         ignored = sorted(set(fheo) - set(TUNED_DEFAULTS))
         if ignored:
             print(f"ignoring FHEO keys the head does not use: {ignored}")
@@ -445,8 +471,14 @@ def parse_args() -> argparse.Namespace:
         "--fheo-params",
         type=Path,
         default=None,
-        help="FHEO best_params.json; its values replace the defaults, "
-        "explicit flags above still win",
+        help="FHEO best_params.json; '{fold}' in the path is replaced by "
+        "the fold index. Its values replace the defaults, explicit flags "
+        "above still win",
+    )
+    parser.add_argument(
+        "--allow-fheo-leak",
+        action="store_true",
+        help="use FHEO params tuned on another fold (test images leak)",
     )
     parser.add_argument(
         "--pos-weight",
@@ -477,20 +509,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
-    hp, hp_source = resolve_hyperparameters(args)
-    args.lr, args.batch_size = hp["lr"], hp["batch_size"]
-    cfg = HeadConfig(
-        image_size=args.image_size,
-        embed_dim=hp["embed_dim"],
-        dropout=hp["dropout"],
-    )
     args.output.mkdir(parents=True, exist_ok=True)
-
-    print("hyperparameters (source: flag > fheo > default)")
-    if args.fheo_params is not None:
-        print(f"  fheo file: {args.fheo_params}")
-    for name, value in hp.items():
-        print(f"  {name}: {value} ({hp_source[name]})")
+    # Resolve every fold's hyperparameters up front so a leak or a missing
+    # FHEO file stops the run before any training.
+    fold_hp = {
+        fold: resolve_hyperparameters(args, fold) for fold in range(args.n_folds)
+    }
 
     mlrun = MLflowRun(
         enabled=not args.no_mlflow,
@@ -501,20 +525,23 @@ def main() -> int:
     mlrun.log_params(
         {
             "epochs": args.epochs,
-            "batch_size": args.batch_size,
-            "lr": args.lr,
             "pos_weight": args.pos_weight,
             "image_size": args.image_size,
             "n_folds": args.n_folds,
-            "embed_dim": cfg.embed_dim,
-            "num_heads": cfg.num_heads,
-            "dilation": cfg.dilation,
-            "use_bilra_in_head": cfg.use_bilra_in_head,
-            "dropout": cfg.dropout,
+            "num_heads": HeadConfig.num_heads,
+            "dilation": HeadConfig.dilation,
+            "use_bilra_in_head": HeadConfig.use_bilra_in_head,
             "fheo_params": str(args.fheo_params) if args.fheo_params else "",
-            **{f"{k}_source": v for k, v in hp_source.items()},
+            "allow_fheo_leak": args.allow_fheo_leak,
         }
     )
+    for fold, (hp, hp_source) in fold_hp.items():
+        mlrun.log_params(
+            {
+                **{f"fold_{fold}_{k}": v for k, v in hp.items()},
+                **{f"fold_{fold}_{k}_source": v for k, v in hp_source.items()},
+            }
+        )
 
     total_inter = total_pred = total_gt = 0
     total_correct = total_pixels = 0
@@ -531,7 +558,19 @@ def main() -> int:
                 f"detector weights not found: {weights}\ntrain the YOLOv8 detector (train.py) first"
             )
 
+        hp, hp_source = fold_hp[fold]
+        args.lr, args.batch_size = hp["lr"], hp["batch_size"]
+        cfg = HeadConfig(
+            image_size=args.image_size,
+            embed_dim=hp["embed_dim"],
+            dropout=hp["dropout"],
+        )
         print(f"=== training relational head, fold {fold} ==")
+        print("hyperparameters (source: flag > fheo > default)")
+        if args.fheo_params is not None:
+            print(f"  fheo file: {fheo_params_path(args, fold)}")
+        for name, value in hp.items():
+            print(f"  {name}: {value} ({hp_source[name]})")
         head, detector = train_one_fold(
             fold_dir=fold_dir,
             weights=weights,
@@ -578,6 +617,8 @@ def main() -> int:
             "box_iou": box_iou,
             "box_iou_at_0.5": box_hit,
             "box_iou_n": len(r["box_ious"]),
+            "hyperparameters": hp,
+            "hyperparameter_sources": hp_source,
         }
         print(
             f" fold {fold} test loss {test_loss:.4f}\n"

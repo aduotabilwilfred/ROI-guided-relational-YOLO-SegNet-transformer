@@ -180,8 +180,11 @@ def tune_relational_head(
     Run FHEO with training-based fitness on one fold.
 
     The fitness of a candidate is: build the head with the candidate's
-    hyperparameters, train it for eval_epochs on this fold, return the fold's
-    validation Dice. Reduced epochs keep each evaluation affordable; the winner
+    hyperparameters, train it for eval_epochs on this fold's train subsets,
+    return the fold's validation Dice. The fold's test subset is never read,
+    so the result is only valid for this same fold: every other fold has
+    this fold's train or val images as its test set. Tune each fold
+    separately and give each fold's final run its own parameters. Reduced epochs keep each evaluation affordable; the winner
     is then trained fully by the normal training loop. pos_weight must match
     the final run's (train.py --pos-weight) so candidates are ranked under the
     same segmentation objective.
@@ -237,7 +240,8 @@ def parse_args():
         "--fold-dir",
         type=str,
         required=True,
-        help="one fold's Ultralytics dir, e.g. outputs/ultralytics_folds/fold_0",
+        help="one fold's Ultralytics dir, e.g. outputs/ultralytics_folds/fold_0; "
+        "the result is only for that fold's final run",
     )
     parser.add_argument(
         "--weights",
@@ -302,6 +306,9 @@ def main():
             {
                 "best_params": result.best_params,
                 "best_fitness": result.best_fitness,
+                # The fold these were tuned on (its train and val subsets);
+                # train.py refuses to use them for any other fold.
+                "fold": Path(args.fold_dir).name,
                 "pos_weight": args.pos_weight,
                 "history": result.history,
             },
