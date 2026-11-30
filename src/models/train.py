@@ -177,6 +177,7 @@ def train_one_fold(
     pos_weight: float = 1.0,
     select_on_val: bool = True,
     schedule_epochs: int | None = None,
+    patience: int = 0,
 ) -> tuple[torch.nn.Module, FrozenYOLOFeatures, dict]:
     """
     Train the head on the fold's train subsets and return (head, detector, info).
@@ -187,7 +188,11 @@ def train_one_fold(
     saving and testing use the selected epoch. The test subset is not read.
     If the val subset is empty, a warning is printed and the last epoch is
     kept. info holds selected_epoch (1-based), best_val_dice and the
-    per-epoch val_dice and lr lists.
+    per-epoch val_dice and lr lists, and stopped_epoch (the last epoch
+    trained).
+
+    With select_on_val and patience > 0, training stops once val Dice has
+    not improved for patience epochs; the best epoch is restored as usual.
 
     The cosine schedule spans schedule_epochs (default: epochs). FHEO sets
     it to the final run's epoch count while training a candidate for fewer
@@ -218,6 +223,7 @@ def train_one_fold(
     best_state, best_val, best_epoch = None, -1.0, epochs
     val_history: list[float] = []
     lr_history: list[float] = []
+    stopped_epoch = 0
 
     for epoch in range(epochs):
         head.train()  # evaluate_fold leaves it in eval mode
@@ -298,6 +304,15 @@ def train_one_fold(
             mlrun.log_metric(f"fold_{fold_idx}_train_dice", train_dice, step=epoch)
             mlrun.log_metric(f"fold_{fold_idx}_train_acc", train_acc, step=epoch)
 
+        stopped_epoch = epoch + 1
+        if select_on_val and patience > 0 and stopped_epoch - best_epoch >= patience:
+            if stopped_epoch < epochs:
+                print(
+                    f" fold {fold_dir.name} | early stop after epoch {stopped_epoch}: "
+                    f"no val Dice gain for {patience} epochs"
+                )
+            break
+
     if best_state is not None:
         head.load_state_dict(best_state)
         print(
@@ -306,11 +321,13 @@ def train_one_fold(
         )
     if mlrun is not None:
         mlrun.log_metric(f"fold_{fold_idx}_selected_epoch", best_epoch)
+        mlrun.log_metric(f"fold_{fold_idx}_stopped_epoch", stopped_epoch)
     info = {
         "selected_epoch": best_epoch,
         "best_val_dice": best_val if best_state is not None else None,
         "val_dice": val_history,
         "lr": lr_history,
+        "stopped_epoch": stopped_epoch,
     }
     return head, detector, info
 
@@ -574,6 +591,14 @@ def parse_args() -> argparse.Namespace:
         help="keep the epoch with the best val Dice (default) or the last",
     )
     parser.add_argument(
+        "--patience",
+        type=int,
+        default=10,
+        help="stop after this many epochs without a val Dice gain; 0 disables. "
+        "Only with --select-on-val. Not in the paper: since the epoch is "
+        "already selected on val, this only saves time",
+    )
+    parser.add_argument(
         "--allow-fheo-leak",
         action="store_true",
         help="use FHEO params tuned on another fold (test images leak)",
@@ -774,6 +799,7 @@ def main() -> int:
             fold_idx=fold,
             pos_weight=args.pos_weight,
             select_on_val=args.select_on_val,
+            patience=args.patience,
         )
 
         torch.save(head.state_dict(), args.output / f"head_fold{fold}.pth")
@@ -816,6 +842,7 @@ def main() -> int:
             "total": test_total,
             "detector_correct": r["det_correct"],
             "selected_epoch": info["selected_epoch"],
+            "stopped_epoch": info["stopped_epoch"],
             "best_val_dice": info["best_val_dice"],
             "val_dice_per_epoch": info["val_dice"],
             "hyperparameters": hp,
@@ -824,6 +851,7 @@ def main() -> int:
                 "epochs": args.epochs,
                 "pos_weight": args.pos_weight,
                 "select_on_val": args.select_on_val,
+                "patience": args.patience,
                 "image_size": args.image_size,
             },
         }
