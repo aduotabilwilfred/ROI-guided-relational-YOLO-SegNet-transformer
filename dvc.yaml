@@ -64,7 +64,9 @@ stages:
       - runs/segment_cv
 
   train_head:
-    cmd: python src/models/train.py --folds-root outputs/ultralytics_folds --detector-project runs/segment_cv --output runs/relational_head --epochs 50 --pos-weight 55 --image-size 512 --fheo-params 'outputs/fheo/fold_{fold}/best_params.json'
+    cmd: python src/models/train.py --folds-root outputs/ultralytics_folds --detector-project runs/segment_cv --output runs/relational_head --epochs ${head_epochs} --pos-weight 55 --image-size 512 --fheo-params 'outputs/fheo/fold_{fold}/best_params.json'
+    params:
+      - head_epochs
     deps:
       - outputs/fheo/fold_0/best_params.json
       - outputs/fheo/fold_1/best_params.json
@@ -95,7 +97,9 @@ stages:
   tune_fheo:
     foreach: [0, 1, 2, 3, 4]
     do:
-      cmd: python src/models/fheo.py --fold-dir outputs/ultralytics_folds/fold_${item} --weights runs/segment_cv/fold_${item}/weights/best.pt --output outputs/fheo/fold_${item}/best_params.json --population 4 --iterations 2 --eval-epochs 4 --pos-weight 55 --device cuda
+      cmd: python src/models/fheo.py --fold-dir outputs/ultralytics_folds/fold_${item} --weights runs/segment_cv/fold_${item}/weights/best.pt --output outputs/fheo/fold_${item}/best_params.json --population 4 --iterations 2 --eval-epochs 4 --final-epochs ${head_epochs} --pos-weight 55 --device cuda
+      params:
+        - head_epochs
       deps:
         - outputs/ultralytics_folds/fold_${item}
         - runs/segment_cv/fold_${item}/weights/best.pt

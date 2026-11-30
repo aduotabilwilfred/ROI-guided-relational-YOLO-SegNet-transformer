@@ -1,1 +1,4 @@
 dataset: BTXRD_yolo
+# Head epochs: train_head trains this long and FHEO candidates use the
+# first --eval-epochs of the same cosine schedule.
+head_epochs: 50

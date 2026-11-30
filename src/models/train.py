@@ -176,6 +176,7 @@ def train_one_fold(
     fold_idx: int = 0,
     pos_weight: float = 1.0,
     select_on_val: bool = True,
+    schedule_epochs: int | None = None,
 ) -> tuple[torch.nn.Module, FrozenYOLOFeatures, dict]:
     """
     Train the head on the fold's train subsets and return (head, detector, info).
@@ -186,14 +187,21 @@ def train_one_fold(
     saving and testing use the selected epoch. The test subset is not read.
     If the val subset is empty, a warning is printed and the last epoch is
     kept. info holds selected_epoch (1-based), best_val_dice and the
-    per-epoch val_dice list.
+    per-epoch val_dice and lr lists.
+
+    The cosine schedule spans schedule_epochs (default: epochs). FHEO sets
+    it to the final run's epoch count while training a candidate for fewer
+    epochs, so a candidate sees exactly the learning rates of the final
+    run's first epochs rather than a schedule squeezed into a few epochs.
     """
     detector = FrozenYOLOFeatures(str(weights), imgsz=cfg.image_size)
     detector.model.to(device)
     head = buildHead(cfg).to(device)
     opt = torch.optim.AdamW(head.parameters(), lr=lr)
     # Cosine annealing from lr to 0 over the run, as in the paper.
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+        opt, T_max=schedule_epochs or epochs
+    )
 
     train_ds = FoldImageDataset(fold_dir, "train", cfg.image_size)
     loader = DataLoader(
@@ -209,6 +217,7 @@ def train_one_fold(
         select_on_val = False
     best_state, best_val, best_epoch = None, -1.0, epochs
     val_history: list[float] = []
+    lr_history: list[float] = []
 
     for epoch in range(epochs):
         head.train()  # evaluate_fold leaves it in eval mode
@@ -254,6 +263,7 @@ def train_one_fold(
         train_dice = (2 * train_inter + eps) / (train_pred + train_gt + eps)
         train_acc = train_correct / train_total if train_total > 0 else 0.0
         train_time = time.time() - start
+        lr_history.append(epoch_lr)
 
         val_text = ""
         if select_on_val:
@@ -300,6 +310,7 @@ def train_one_fold(
         "selected_epoch": best_epoch,
         "best_val_dice": best_val if best_state is not None else None,
         "val_dice": val_history,
+        "lr": lr_history,
     }
     return head, detector, info
 
@@ -468,6 +479,13 @@ def resolve_hyperparameters(
             raise SystemExit(f"FHEO params not found: {path}")
         data = json.loads(path.read_text())
         fheo = data.get("best_params", data)
+        tuned_for = data.get("final_epochs")
+        if tuned_for is not None and tuned_for != args.epochs:
+            print(
+                f"WARNING: {path} was tuned for a {tuned_for}-epoch schedule but "
+                f"this run uses --epochs {args.epochs}; the tuned lr assumed "
+                "the other schedule"
+            )
         tuned_on = data.get("fold")
         if tuned_on != f"fold_{fold}":
             msg = (

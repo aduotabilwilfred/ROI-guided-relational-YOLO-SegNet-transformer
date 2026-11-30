@@ -179,6 +179,7 @@ def tune_relational_head(
     cfg: FHEOConfig = None,
     space: SearchSpace = None,
     pos_weight: float = 55.0,
+    final_epochs: int = 50,
 ) -> FHEOResult:
     """
     Run FHEO with training-based fitness on one fold.
@@ -191,7 +192,10 @@ def tune_relational_head(
     separately and give each fold's final run its own parameters. Reduced epochs keep each evaluation affordable; the winner
     is then trained fully by the normal training loop. pos_weight must match
     the final run's (train.py --pos-weight) so candidates are ranked under the
-    same segmentation objective.
+    same segmentation objective. Each candidate trains for eval_epochs with
+    the first eval_epochs of the final run's cosine schedule (T_max =
+    final_epochs, train.py's --epochs), so a high peak lr is judged at the
+    rates it will actually run at, not decayed to zero within eval_epochs.
 
     This wraps the real training, so it needs a GPU and materialised fold data.
     The optimiser engine itself (FHEO class) is tested independently against
@@ -218,6 +222,7 @@ def tune_relational_head(
             batch_size=int(params["batch_size"]),
             lr=float(params["lr"]),
             pos_weight=pos_weight,
+            schedule_epochs=final_epochs,
         )
         if info["best_val_dice"] is not None:
             # Best epoch's val Dice: the same selection the final run makes.
@@ -271,6 +276,13 @@ def parse_args():
         help="candidates per generation (small = feasible)",
     )
     parser.add_argument("--iterations", type=int, default=10, help="FHEO iterations")
+    parser.add_argument(
+        "--final-epochs",
+        type=int,
+        default=50,
+        help="epochs of the final head run (train.py --epochs); candidates "
+        "use the first --eval-epochs of that cosine schedule",
+    )
     parser.add_argument("--image-size", type=int, default=512)
     parser.add_argument(
         "--pos-weight",
@@ -304,6 +316,7 @@ def main():
         eval_epochs=args.eval_epochs,
         cfg=fheo_cfg,
         pos_weight=args.pos_weight,
+        final_epochs=args.final_epochs,
     )
 
     out = Path(args.output)
@@ -317,6 +330,8 @@ def main():
                 # train.py refuses to use them for any other fold.
                 "fold": Path(args.fold_dir).name,
                 "pos_weight": args.pos_weight,
+                "final_epochs": args.final_epochs,
+                "eval_epochs": args.eval_epochs,
                 "history": result.history,
             },
             indent=2,
