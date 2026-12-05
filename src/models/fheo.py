@@ -180,6 +180,7 @@ def tune_relational_head(
     space: SearchSpace = None,
     pos_weight: float = 55.0,
     final_epochs: int = 50,
+    augment: bool = True,
 ) -> FHEOResult:
     """
     Run FHEO with training-based fitness on one fold.
@@ -223,6 +224,7 @@ def tune_relational_head(
             lr=float(params["lr"]),
             pos_weight=pos_weight,
             schedule_epochs=final_epochs,
+            augment=augment,
         )
         if info["best_val_dice"] is not None:
             # Best epoch's val Dice: the same selection the final run makes.
@@ -277,6 +279,13 @@ def parse_args():
     )
     parser.add_argument("--iterations", type=int, default=10, help="FHEO iterations")
     parser.add_argument(
+        "--augment",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="augment candidates' training images, as train.py does; keep "
+        "the same setting as the final run",
+    )
+    parser.add_argument(
         "--final-epochs",
         type=int,
         default=50,
@@ -317,6 +326,7 @@ def main():
         cfg=fheo_cfg,
         pos_weight=args.pos_weight,
         final_epochs=args.final_epochs,
+        augment=args.augment,
     )
 
     out = Path(args.output)
@@ -332,6 +342,7 @@ def main():
                 "pos_weight": args.pos_weight,
                 "final_epochs": args.final_epochs,
                 "eval_epochs": args.eval_epochs,
+                "augment": args.augment,
                 "history": result.history,
             },
             indent=2,

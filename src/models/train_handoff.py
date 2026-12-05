@@ -98,7 +98,7 @@ class FrozenYOLOFeatures(nn.Module):
 
     @torch.no_grad()
     def detect(
-        self, image_paths: list[str], mask_size: int | None = None
+        self, image_paths: list[str | np.ndarray], mask_size: int | None = None
     ) -> Detections:
         """
         Run Ultralytics predict once and return boxes, scores and merged masks.
@@ -134,7 +134,7 @@ class FrozenYOLOFeatures(nn.Module):
         return Detections(boxes=boxes, scores=scores, masks=masks)
 
     @torch.no_grad()
-    def detect_boxes(self, image_paths: list[str]) -> list[torch.Tensor]:
+    def detect_boxes(self, image_paths: list[str | np.ndarray]) -> list[torch.Tensor]:
         """
         Return per-image normalised xyxy boxes from the frozen detector.
 

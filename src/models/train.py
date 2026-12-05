@@ -75,10 +75,27 @@ class FoldImageDataset(Dataset):
     detector predicts from files), and the ground-truth mask.
     """
 
-    def __init__(self, fold_dir: Path, role: str, image_size: int = 512):
+    # Training augmentation (paper: flips, random rotation, zoom and contrast
+    # jitter; it gives no magnitudes). Rotation, flip and brightness gain
+    # match the stage-1 detector's settings (degrees 10, fliplr 0.5,
+    # hsv_v 0.2); zoom is kept to 0.75-1.25 so small tumours stay in frame.
+    AUG_DEGREES = 10.0
+    AUG_ZOOM = (0.75, 1.25)
+    AUG_FLIP_P = 0.5
+    AUG_GAIN = (0.8, 1.2)
+    AUG_CONTRAST = (0.8, 1.2)
+
+    def __init__(
+        self,
+        fold_dir: Path,
+        role: str,
+        image_size: int = 512,
+        augment: bool = False,
+    ):
         self.image_dir = fold_dir / role / "images"
         self.labels_dir = fold_dir / role / "labels"
         self.size = image_size
+        self.augment = augment
         self.paths = sorted(self.image_dir.glob("*.png")) + sorted(
             self.image_dir.glob("*.jpg")
         )
@@ -86,21 +103,58 @@ class FoldImageDataset(Dataset):
     def __len__(self):
         return len(self.paths)
 
-    def _mask_from_labels(self, label_path: Path) -> np.ndarray:
-        mask = np.zeros((self.size, self.size), dtype=np.uint8)
+    def _polygons(self, label_path: Path) -> list[np.ndarray]:
+        """Label polygons in pixel coordinates of the size x size image."""
+        polys = []
         if not label_path.exists():
-            return mask
-
+            return polys
         for line in label_path.read_text().splitlines():
             parts = line.split()
             if len(parts) < 7:
                 continue
             coords = np.array([float(v) for v in parts[1:]], dtype=np.float64)
-            pts = (coords.reshape(-1, 2) * self.size).astype(np.int32)
-            cv2.fillPoly(mask, [pts], 1)
+            polys.append(coords.reshape(-1, 2) * self.size)
+        return polys
+
+    def _rasterise(self, polys: list[np.ndarray]) -> np.ndarray:
+        mask = np.zeros((self.size, self.size), dtype=np.uint8)
+        for pts in polys:
+            cv2.fillPoly(mask, [pts.astype(np.int32)], 1)
         return mask
 
-    def _first_polygon_box(self, label_path: Path, mask: np.ndarray) -> np.ndarray:
+    def _mask_from_labels(self, label_path: Path) -> np.ndarray:
+        return self._rasterise(self._polygons(label_path))
+
+    def _augment(
+        self, img: np.ndarray, polys: list[np.ndarray], rng: np.random.Generator
+    ) -> tuple[np.ndarray, list[np.ndarray]]:
+        """
+        One random rotation + zoom about the centre and a horizontal flip,
+        applied to the image and the polygon points together (so the mask
+        follows exactly), then brightness gain and contrast jitter on the
+        image only. Uncovered borders are 0, like the letterbox padding.
+        """
+        size = self.size
+        angle = rng.uniform(-self.AUG_DEGREES, self.AUG_DEGREES)
+        zoom = rng.uniform(*self.AUG_ZOOM)
+        mat = cv2.getRotationMatrix2D((size / 2, size / 2), angle, zoom)
+        if rng.random() < self.AUG_FLIP_P:
+            flip = np.array([[-1.0, 0.0, size - 1.0], [0.0, 1.0, 0.0], [0, 0, 1]])
+            mat = (flip @ np.vstack([mat, [0, 0, 1]]))[:2]
+        img = cv2.warpAffine(
+            img, mat, (size, size), flags=cv2.INTER_LINEAR, borderValue=0
+        )
+        polys = [np.c_[p, np.ones(len(p))] @ mat.T for p in polys]
+        gain = rng.uniform(*self.AUG_GAIN)
+        contrast = rng.uniform(*self.AUG_CONTRAST)
+        f = img.astype(np.float32)
+        f = (f - f.mean()) * contrast + f.mean()
+        img = np.clip(np.rint(f * gain), 0, 255).astype(np.uint8)
+        return img, polys
+
+    def _first_polygon_box(
+        self, polys: list[np.ndarray], mask: np.ndarray
+    ) -> np.ndarray:
         """
         Ground-truth box for box IoU: bounds of the first polygon, normalised xyxy.
 
@@ -108,14 +162,9 @@ class FoldImageDataset(Dataset):
         the mask is non-empty. Returns zeros when there is no such box.
         """
         box = np.zeros(4, dtype=np.float32)
-        if not label_path.exists() or not mask.any():
+        if not mask.any():
             return box
-        for line in label_path.read_text().splitlines():
-            parts = line.split()
-            if len(parts) < 7:
-                continue
-            coords = np.array([float(v) for v in parts[1:]], dtype=np.float64)
-            pts = coords.reshape(-1, 2) * self.size
+        for pts in polys:
             x1, y1 = np.clip(pts.min(axis=0), 0, self.size)
             x2, y2 = np.clip(pts.max(axis=0), 0, self.size)
             if x2 > x1 and y2 > y1:
@@ -132,8 +181,12 @@ class FoldImageDataset(Dataset):
         img = cv2.resize(img, (self.size, self.size))
         rgb = np.repeat(img[None], 3, axis=0).astype(np.float32) / 255.0
         label_path = self.labels_dir / f"{path.stem}.txt"
-        mask = self._mask_from_labels(label_path)
-        gt_box = self._first_polygon_box(label_path, mask)
+        polys = self._polygons(label_path)
+        if self.augment:
+            img, polys = self._augment(img, polys, np.random.default_rng())
+            rgb = np.repeat(img[None], 3, axis=0).astype(np.float32) / 255.0
+        mask = self._rasterise(polys)
+        gt_box = self._first_polygon_box(polys, mask)
         return {
             "image": torch.from_numpy(rgb),
             "mask": torch.from_numpy(mask).float(),
@@ -178,6 +231,7 @@ def train_one_fold(
     select_on_val: bool = True,
     schedule_epochs: int | None = None,
     patience: int = 0,
+    augment: bool = True,
 ) -> tuple[torch.nn.Module, FrozenYOLOFeatures, dict]:
     """
     Train the head on the fold's train subsets and return (head, detector, info).
@@ -190,6 +244,11 @@ def train_one_fold(
     kept. info holds selected_epoch (1-based), best_val_dice and the
     per-epoch val_dice and lr lists, and stopped_epoch (the last epoch
     trained).
+
+    With augment, training images get FoldImageDataset's random flip,
+    rotation, zoom and intensity jitter, and the frozen detector predicts
+    boxes from the augmented image itself, so features, boxes and mask all
+    describe the same picture. Val and test are never augmented.
 
     With select_on_val and patience > 0, training stops once val Dice has
     not improved for patience epochs; the best epoch is restored as usual.
@@ -208,7 +267,7 @@ def train_one_fold(
         opt, T_max=schedule_epochs or epochs
     )
 
-    train_ds = FoldImageDataset(fold_dir, "train", cfg.image_size)
+    train_ds = FoldImageDataset(fold_dir, "train", cfg.image_size, augment=augment)
     loader = DataLoader(
         train_ds, batch_size=batch_size, shuffle=True, collate_fn=collate
     )
@@ -237,11 +296,21 @@ def train_one_fold(
 
             """
             frozen detector runs twice per image
-            once on the tensor to hook neck features, once on the file paths so ultralytics predict
-            does its own letterbox + NMS for boxes. Both see identical content
+            once on the tensor to hook neck features, once on the image itself so ultralytics predict
+            does its own letterbox + NMS for boxes. Both see identical content: the file when not
+            augmenting, the augmented image (as uint8 BGR, as predict reads files) when augmenting
             """
             feats = detector.extract_features(images)
-            boxes = detector.detect_boxes(batch["path"])
+            if augment:
+                sources = [
+                    np.ascontiguousarray(
+                        (im.permute(1, 2, 0).numpy() * 255).round().astype(np.uint8)
+                    )
+                    for im in batch["image"]
+                ]
+            else:
+                sources = batch["path"]
+            boxes = detector.detect_boxes(sources)
             opt.zero_grad()
             logits = head(feats, boxes)
             loss = seg_objective(logits, targets, pos_weight)
@@ -496,6 +565,12 @@ def resolve_hyperparameters(
             raise SystemExit(f"FHEO params not found: {path}")
         data = json.loads(path.read_text())
         fheo = data.get("best_params", data)
+        tuned_aug = data.get("augment")
+        if tuned_aug is not None and tuned_aug != args.augment:
+            print(
+                f"WARNING: {path} was tuned with augment={tuned_aug} but this "
+                f"run uses augment={args.augment}"
+            )
         tuned_for = data.get("final_epochs")
         if tuned_for is not None and tuned_for != args.epochs:
             print(
@@ -589,6 +664,13 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="keep the epoch with the best val Dice (default) or the last",
+    )
+    parser.add_argument(
+        "--augment",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="augment training images (flip, rotation, zoom, intensity); "
+        "--no-augment turns it off. Val and test are never augmented",
     )
     parser.add_argument(
         "--patience",
@@ -800,6 +882,7 @@ def main() -> int:
             pos_weight=args.pos_weight,
             select_on_val=args.select_on_val,
             patience=args.patience,
+            augment=args.augment,
         )
 
         torch.save(head.state_dict(), args.output / f"head_fold{fold}.pth")
@@ -852,6 +935,7 @@ def main() -> int:
                 "pos_weight": args.pos_weight,
                 "select_on_val": args.select_on_val,
                 "patience": args.patience,
+                "augment": args.augment,
                 "image_size": args.image_size,
             },
         }
