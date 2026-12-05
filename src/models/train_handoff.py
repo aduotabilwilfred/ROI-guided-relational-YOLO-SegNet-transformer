@@ -52,6 +52,39 @@ def _find_segment_source_layers(model: nn.Module) -> list[int]:
     raise RuntimeError("no Segment/Detect head found in model")
 
 
+@torch.no_grad()
+def _find_stride4_layer(model: nn.Module, probe: int = 64) -> tuple[int, int]:
+    """
+    Index and channel count of the last layer whose output is at stride 4.
+
+    Runs one small dummy image through the model and reads every layer's
+    output size. In YOLOv8 that is the backbone's first C2f block (index 2,
+    32 channels in the nano model); the neck never returns to stride 4.
+    """
+    sizes: dict[int, tuple[int, int]] = {}
+    hooks = [
+        layer.register_forward_hook(
+            lambda m, i, o, idx=idx: (
+                sizes.__setitem__(idx, tuple(o.shape[1:3]))
+                if torch.is_tensor(o)
+                else None
+            )
+        )
+        for idx, layer in enumerate(model.model)
+    ]
+    try:
+        device = next(model.parameters()).device
+        model(torch.zeros(1, 3, probe, probe, device=device))
+    finally:
+        for h in hooks:
+            h.remove()
+    stride4 = [idx for idx, (_, hgt) in sizes.items() if hgt == probe // 4]
+    if not stride4:
+        raise RuntimeError("no stride-4 layer found in model")
+    idx = max(stride4)
+    return idx, sizes[idx][0]
+
+
 class FrozenYOLOFeatures(nn.Module):
     """Wrap a trained YOLOv8 to yield frozen neck features and detected boxes.
 
@@ -73,9 +106,10 @@ class FrozenYOLOFeatures(nn.Module):
         self.conf = conf
         self.imgsz = imgsz
         self.source_layers = _find_segment_source_layers(self.model)
+        self.stride4_layer, self.stride4_channels = _find_stride4_layer(self.model)
 
         self._feats: dict = {}
-        for idx in self.source_layers:
+        for idx in [*self.source_layers, self.stride4_layer]:
             self.model.model[idx].register_forward_hook(self._make_hook(idx))
 
     def _make_hook(self, idx: int):
@@ -87,14 +121,17 @@ class FrozenYOLOFeatures(nn.Module):
     @torch.no_grad()
     def extract_features(self, images: torch.Tensor) -> list[torch.Tensor]:
         """
-        Run the frozen backbone and return the neck features P3, P4, P5.
+        Run the frozen backbone and return P3, P4, P5 and the stride-4 map.
 
-        images : (B, 3, H, W) preprocessed tensor. Returns the feature maps in
-        source-layer order (finest first).
+        images : (B, 3, H, W) preprocessed tensor. Returns the neck features
+        in source-layer order (finest first), followed by the backbone's last
+        stride-4 feature map (H/4 x W/4), which the head's decoder uses.
         """
         self._feats.clear()
         self.model(images)
-        return [self._feats[idx] for idx in self.source_layers]
+        return [self._feats[idx] for idx in self.source_layers] + [
+            self._feats[self.stride4_layer]
+        ]
 
     @torch.no_grad()
     def detect(

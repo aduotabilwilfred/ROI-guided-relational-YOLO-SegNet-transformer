@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import cv2
@@ -260,6 +261,8 @@ def train_one_fold(
     """
     detector = FrozenYOLOFeatures(str(weights), imgsz=cfg.image_size)
     detector.model.to(device)
+    if cfg.use_stride4:
+        cfg = replace(cfg, stride4_channels=detector.stride4_channels)
     head = buildHead(cfg).to(device)
     opt = torch.optim.AdamW(head.parameters(), lr=lr)
     # Cosine annealing from lr to 0 over the run, as in the paper.

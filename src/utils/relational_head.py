@@ -29,6 +29,11 @@ class HeadConfig:
     # applied; it is used on the RTrB attention branches and before the
     # decoder's classifier. 0.0 keeps the untuned behaviour.
     dropout: float = 0.0
+    # Stride-4 backbone map fed to the decoder only (no attention there), so
+    # the mask is decoded at h/4 x w/4 as the paper states, not at P3's h/8.
+    # Its channel count is set from the detector (32 for YOLOv8n).
+    use_stride4: bool = True
+    stride4_channels: int = 32
 
 
 class RelationalStage(nn.Module):
@@ -85,9 +90,10 @@ class RelationalSegHead(nn.Module):
             [RelationalStage(c, c.embed_dim) for _ in c.backbone_channels]
         )
 
-        # decoder fuses stage outputs to the mask
+        # decoder fuses stage outputs (and the stride-4 map) to the mask
+        extra = [c.stride4_channels] if c.use_stride4 else []
         self.decoder = AllMLPDecoder(
-            in_channels=[c.embed_dim] * len(c.backbone_channels),
+            in_channels=[c.embed_dim] * len(c.backbone_channels) + extra,
             embed_dim=c.embed_dim,
             num_classes=c.num_classes,
             out_size=c.image_size,
@@ -97,6 +103,10 @@ class RelationalSegHead(nn.Module):
     def forward(
         self, feats: list[torch.Tensor], boxes: list[torch.Tensor]
     ) -> torch.Tensor:
+        """
+        feats: P3, P4, P5 (one relational stage each), then the stride-4 map
+        when cfg.use_stride4, which goes straight to the decoder.
+        """
         c = self.cfg
         stage_outputs = []
         for proj, stage, feat in zip(self.scale_proj, self.stages, feats):
@@ -105,6 +115,8 @@ class RelationalSegHead(nn.Module):
             masks = build_roi_masks(boxes, h, w, dilation=c.dilation, device=x.device)
 
             stage_outputs.append(stage(x, masks.m_mask, masks.w_mask))
+        if c.use_stride4:
+            stage_outputs.append(feats[len(c.backbone_channels)])
         return self.decoder(stage_outputs)
 
 
