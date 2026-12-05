@@ -15,6 +15,14 @@ from torch.utils.data import DataLoader, Dataset
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from models.train_handoff import FrozenYOLOFeatures
+from utils.head_diagnostics import (
+    diagnose,
+    format_table,
+    mlflow_metrics,
+    read_rows_csv,
+    save_example_grid,
+    write_rows_csv,
+)
 from utils.losses import seg_objective
 from utils.relational_head import HeadConfig, buildHead
 
@@ -415,9 +423,16 @@ def evaluate_fold(
     presence_min_pixels: int = 20,
     role: str = "test",
     pos_weight: float = 1.0,
+    collect_images: bool = False,
+    thumb_size: int = 128,
 ) -> dict:
     """
     Evaluate the head and, as a baseline, the frozen detector on one split.
+
+    With collect_images, also returns per-image rows (ground-truth area and
+    each model's area and intersection) for the head-vs-detector diagnostic,
+    and thumb_size thumbnails of image, ground truth and both masks for the
+    example grid. These reuse the predictions already made here.
 
     One predict call per batch gives both the boxes the head uses and the
     detector's own merged masks, so the baseline costs no extra inference.
@@ -436,6 +451,8 @@ def evaluate_fold(
     ) | dict.fromkeys(("det_inter", "det_pred_area", "det_correct"), 0)
     running_loss = 0.0
     box_ious: list[float] = []
+    rows: list[dict] = []
+    thumbs: dict[str, dict] = {}
 
     for batch in loader:
         images = batch["image"].to(device)
@@ -474,8 +491,38 @@ def evaluate_fold(
             else:
                 box_ious.append(box_iou_xyxy(boxes[0], batch["gt_box"][i]))
 
+        if collect_images:
+            for i, path in enumerate(batch["path"]):
+                name = Path(path).name
+                g, h, d = targets[i, 0], pred[i, 0], det[i, 0]
+                rows.append(
+                    {
+                        "image": name,
+                        "gt_area": int(g.sum().item()),
+                        "head_area": int(h.sum().item()),
+                        "head_inter": int((h * g).sum().item()),
+                        "detector_area": int(d.sum().item()),
+                        "detector_inter": int((d * g).sum().item()),
+                    }
+                )
+                small = (thumb_size, thumb_size)
+                img = (batch["image"][i, 0].numpy() * 255).astype(np.uint8)
+                thumbs[name] = {
+                    "image": cv2.resize(img, small, interpolation=cv2.INTER_AREA),
+                    **{
+                        k: cv2.resize(
+                            m.cpu().numpy().astype(np.uint8),
+                            small,
+                            interpolation=cv2.INTER_NEAREST,
+                        )
+                        for k, m in (("gt", g), ("head", h), ("detector", d))
+                    },
+                }
+
     out["loss"] = running_loss / len(loader)
     out["box_ious"] = box_ious
+    if collect_images:
+        out["rows"], out["thumbs"] = rows, thumbs
     return out
 
 
@@ -898,6 +945,7 @@ def main() -> int:
             device=args.device,
             batch_size=args.batch_size,
             pos_weight=args.pos_weight,
+            collect_images=True,
         )
         inter, pred, gt = r["inter"], r["pred_area"], r["gt_area"]
         test_loss, test_correct, test_total = r["loss"], r["correct"], r["total"]
@@ -942,6 +990,15 @@ def main() -> int:
                 "image_size": args.image_size,
             },
         }
+        rows = [{"fold": fold, **row} for row in r["rows"]]
+        write_rows_csv(rows, args.output / f"fold_{fold}_test_images.csv")
+        diag = diagnose(rows)
+        record["diagnostic"] = diag
+        record["example_images"] = save_example_grid(
+            rows, r["thumbs"], args.output / f"fold_{fold}_examples.png"
+        )
+        for key, value in mlflow_metrics(diag, f"fold_{fold}_diag_").items():
+            mlrun.log_metric(key, value)
         (args.output / f"fold_{fold}_metrics.json").write_text(
             json.dumps(record, indent=2)
         )
@@ -953,6 +1010,7 @@ def main() -> int:
             f"   detector box IoU {box_iou:.4f} | IoU>=0.5 {box_hit:.4f} "
             f"(n={len(r['box_ious'])} tumour images)"
         )
+        print(format_table(diag))
         for key, value in (
             ("test_loss", test_loss),
             ("test_dice", fold_dice),
@@ -987,6 +1045,15 @@ def main() -> int:
             "files from earlier runs if that is not intended"
         )
     report = summarise_folds(per_fold)
+    all_rows = []
+    for fold in per_fold:
+        csv_path = args.output / f"fold_{fold}_test_images.csv"
+        if csv_path.exists():
+            all_rows += read_rows_csv(csv_path)
+    if all_rows:
+        report["diagnostic"] = diagnose(all_rows)
+        for key, value in mlflow_metrics(report["diagnostic"], "diag_").items():
+            mlrun.log_metric(key, value)
     (args.output / "pooled_metrics.json").write_text(json.dumps(report, indent=2))
     write_fold_csv(per_fold, args.output / "per_fold_metrics.csv")
 
@@ -1019,8 +1086,15 @@ def main() -> int:
     for name, stats in report["across_folds"].items():
         sd = "n/a" if stats["sd"] is None else f"{stats['sd']:.4f}"
         print(f"  {name:22s} {stats['mean']:.4f} +/- {sd}")
+    if "diagnostic" in report:
+        print(f"head vs detector, all test images of folds {sorted(per_fold)}")
+        print(format_table(report["diagnostic"]))
     print(f"metrics written to {args.output / 'pooled_metrics.json'}")
     print(f"per-fold table written to {args.output / 'per_fold_metrics.csv'}")
+    print(
+        f"per-image tables and example grids: {args.output}/fold_K_test_images.csv, "
+        "fold_K_examples.png"
+    )
     return 0
 
 

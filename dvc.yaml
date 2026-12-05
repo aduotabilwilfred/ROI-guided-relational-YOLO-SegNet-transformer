@@ -79,6 +79,7 @@ stages:
       - src/models/train_handoff.py
       - src/data/make_folds.py
       - src/utils/losses.py
+      - src/utils/head_diagnostics.py
       - src/utils/allmlp_decoder.py
       - src/utils/bilra_attention.py
       - src/utils/efficient_attention.py
