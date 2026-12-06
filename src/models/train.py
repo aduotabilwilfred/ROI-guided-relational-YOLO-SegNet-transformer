@@ -4,7 +4,7 @@ import argparse
 import json
 import sys
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import cv2
@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader, Dataset
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from models.train_handoff import FrozenYOLOFeatures
+from utils.cutoffs import DEFAULT_CUTOFF, CutoffGrid, apply_cutoff
 from utils.head_diagnostics import (
     diagnose,
     format_table,
@@ -425,6 +426,7 @@ def evaluate_fold(
     pos_weight: float = 1.0,
     collect_images: bool = False,
     thumb_size: int = 128,
+    cutoff: tuple[float, int] | None = None,
 ) -> dict:
     """
     Evaluate the head and, as a baseline, the frozen detector on one split.
@@ -433,6 +435,12 @@ def evaluate_fold(
     each model's area and intersection) for the head-vs-detector diagnostic,
     and thumb_size thumbnails of image, ground truth and both masks for the
     example grid. These reuse the predictions already made here.
+
+    The top-level head counts (inter, pred_area, correct) use the default
+    rule, probability > 0.5. With cutoff=(threshold, min_area), tuned on
+    validation by tune_cutoffs, the same probabilities are also scored under
+    that rule (tuned_inter, tuned_pred_area, tuned_correct), and rows and
+    thumbnails carry both.
 
     One predict call per batch gives both the boxes the head uses and the
     detector's own merged masks, so the baseline costs no extra inference.
@@ -448,7 +456,17 @@ def evaluate_fold(
 
     out = dict.fromkeys(
         ("inter", "pred_area", "gt_area", "correct", "total"), 0
-    ) | dict.fromkeys(("det_inter", "det_pred_area", "det_correct"), 0)
+    ) | dict.fromkeys(
+        (
+            "det_inter",
+            "det_pred_area",
+            "det_correct",
+            "tuned_inter",
+            "tuned_pred_area",
+            "tuned_correct",
+        ),
+        0,
+    )
     running_loss = 0.0
     box_ious: list[float] = []
     rows: list[dict] = []
@@ -463,7 +481,16 @@ def evaluate_fold(
         logits = head(feats, dets.boxes)
         loss = seg_objective(logits, targets, pos_weight)
         running_loss += loss.item()
-        pred = (logits.sigmoid() > 0.5).float()
+        probs = logits.sigmoid()
+        pred = (probs > DEFAULT_CUTOFF[0]).float()
+        if cutoff is not None:
+            prob_np = probs[:, 0].float().cpu().numpy()
+            tuned = torch.from_numpy(
+                np.stack([apply_cutoff(p, *cutoff) for p in prob_np])
+            )
+            tuned = tuned.float().unsqueeze(1).to(device)
+        else:
+            tuned = pred
 
         out["inter"] += int((pred * targets).sum().item())
         out["pred_area"] += int(pred.sum().item())
@@ -474,6 +501,12 @@ def evaluate_fold(
         pred_has_tumour = pred.flatten(1).sum(dim=1) > presence_min_pixels
         out["correct"] += int((pred_has_tumour == actual_has_tumour).sum().item())
         out["total"] += targets.shape[0]
+        out["tuned_inter"] += int((tuned * targets).sum().item())
+        out["tuned_pred_area"] += int(tuned.sum().item())
+        tuned_has_tumour = tuned.flatten(1).sum(dim=1) > presence_min_pixels
+        out["tuned_correct"] += int(
+            (tuned_has_tumour == actual_has_tumour).sum().item()
+        )
 
         # Detector baseline on the same images, same rules.
         det = torch.from_numpy(np.stack(dets.masks)).float().unsqueeze(1).to(device)
@@ -494,13 +527,16 @@ def evaluate_fold(
         if collect_images:
             for i, path in enumerate(batch["path"]):
                 name = Path(path).name
-                g, h, d = targets[i, 0], pred[i, 0], det[i, 0]
+                g, h, d = targets[i, 0], tuned[i, 0], det[i, 0]
+                h0 = pred[i, 0]
                 rows.append(
                     {
                         "image": name,
                         "gt_area": int(g.sum().item()),
                         "head_area": int(h.sum().item()),
                         "head_inter": int((h * g).sum().item()),
+                        "head_default_area": int(h0.sum().item()),
+                        "head_default_inter": int((h0 * g).sum().item()),
                         "detector_area": int(d.sum().item()),
                         "detector_inter": int((d * g).sum().item()),
                     }
@@ -524,6 +560,40 @@ def evaluate_fold(
     if collect_images:
         out["rows"], out["thumbs"] = rows, thumbs
     return out
+
+
+@torch.no_grad()
+def tune_cutoffs(
+    head,
+    detector,
+    fold_dir: Path,
+    cfg: HeadConfig,
+    device: str,
+    batch_size: int,
+) -> dict | None:
+    """
+    Pick the head's decision cut-off on the fold's VALIDATION split.
+
+    Grid-searches the pixel threshold and the minimum component area
+    (utils.cutoffs) for the highest pooled val Dice, accumulating counts
+    batch by batch, so no probability maps are stored. Only fold_dir/val is
+    read; there is deliberately no role argument, so the test split cannot
+    influence the choice. Returns None when val has no images.
+    """
+    ds = FoldImageDataset(fold_dir, "val", cfg.image_size)
+    assert ds.image_dir.parent.name == "val", ds.image_dir
+    if len(ds) == 0:
+        return None
+    head.eval()
+    grid = CutoffGrid()
+    loader = DataLoader(ds, batch_size=batch_size, collate_fn=collate, shuffle=False)
+    for batch in loader:
+        images = batch["image"].to(device)
+        feats = detector.extract_features(images)
+        boxes = detector.detect_boxes(batch["path"])
+        probs = head(feats, boxes).sigmoid()[:, 0].float().cpu().numpy()
+        grid.add(probs, batch["mask"].numpy() > 0)
+    return grid.best()
 
 
 def accumulate_fold_dice(
@@ -766,6 +836,10 @@ FOLD_CSV_COLUMNS = (
     "fold",
     "dice",
     "acc",
+    "dice_default",
+    "acc_default",
+    "threshold",
+    "min_area",
     "detector_dice",
     "detector_acc",
     "box_iou",
@@ -774,6 +848,8 @@ FOLD_CSV_COLUMNS = (
 ACROSS_FOLD_METRICS = {
     "dice": "dice",
     "acc_mask_derived": "acc",
+    "dice_default_cutoff": "dice_default",
+    "acc_mask_derived_default_cutoff": "acc_default",
     "detector_dice": "detector_dice",
     "box_iou": "box_iou",
 }
@@ -809,6 +885,9 @@ def summarise_folds(per_fold: dict[int, dict]) -> dict:
             "box_iou_n",
             "box_iou_sum",
             "box_iou_hits",
+            "intersection_default",
+            "pred_area_default",
+            "correct_default",
         )
     }
     n_img, n_box = tot["total"], tot["box_iou_n"]
@@ -817,6 +896,9 @@ def summarise_folds(per_fold: dict[int, dict]) -> dict:
         "pooled_dice": (2 * tot["intersection"] + eps)
         / (tot["pred_area"] + tot["gt_area"] + eps),
         "pooled_acc": tot["correct"] / n_img if n_img else 0.0,
+        "pooled_dice_default_cutoff": (2 * tot["intersection_default"] + eps)
+        / (tot["pred_area_default"] + tot["gt_area"] + eps),
+        "pooled_acc_default_cutoff": tot["correct_default"] / n_img if n_img else 0.0,
         "pooled_detector_dice": (2 * tot["detector_intersection"] + eps)
         / (tot["detector_pred_area"] + tot["gt_area"] + eps),
         "pooled_detector_acc": tot["detector_correct"] / n_img if n_img else 0.0,
@@ -831,6 +913,8 @@ def summarise_folds(per_fold: dict[int, dict]) -> dict:
         else {},
         "notes": {
             "acc": "mask-derived: predicted area > 20 px vs non-empty ground truth",
+            "cutoff": "head metrics use each fold's val-tuned cut-off (threshold, "
+            "min component area); *_default_cutoff use probability > 0.5",
             "box_iou": "top-confidence detector box vs first-polygon box, "
             "tumour images only; 0.0 when the detector finds no box",
             "sd": "sample standard deviation (ddof=1) across folds",
@@ -935,7 +1019,41 @@ def main() -> int:
             augment=args.augment,
         )
 
-        torch.save(head.state_dict(), args.output / f"head_fold{fold}.pth")
+        t0 = time.time()
+        tuned = tune_cutoffs(
+            head, detector, fold_dir, cfg, args.device, args.batch_size
+        )
+        if tuned is None:
+            print(
+                f"WARNING: {fold_dir / 'val'} has no images; using the default "
+                f"cut-off {DEFAULT_CUTOFF}"
+            )
+            tuned = {
+                "threshold": DEFAULT_CUTOFF[0],
+                "min_area": DEFAULT_CUTOFF[1],
+                "val_dice_tuned": None,
+                "val_dice_default": None,
+                "val_images": 0,
+            }
+        tuned["tuning_seconds"] = time.time() - t0
+        cut = (tuned["threshold"], tuned["min_area"])
+        if tuned["val_dice_tuned"] is not None:
+            print(
+                f" fold {fold} cut-off tuned on val: threshold {cut[0]:.2f}, min "
+                f"area {cut[1]} px (val Dice {tuned['val_dice_default']:.4f} at "
+                f"default -> {tuned['val_dice_tuned']:.4f}; "
+                f"{tuned['tuning_seconds']:.0f}s)"
+            )
+        # Weights and cut-off together, so a later re-score reproduces both.
+        torch.save(
+            {
+                "head_state_dict": head.state_dict(),
+                "head_config": asdict(cfg),
+                "cutoff": {"threshold": cut[0], "min_area": cut[1]},
+                "selected_epoch": info["selected_epoch"],
+            },
+            args.output / f"head_fold{fold}.pth",
+        )
 
         r = evaluate_fold(
             head=head,
@@ -946,12 +1064,20 @@ def main() -> int:
             batch_size=args.batch_size,
             pos_weight=args.pos_weight,
             collect_images=True,
+            cutoff=cut,
         )
-        inter, pred, gt = r["inter"], r["pred_area"], r["gt_area"]
-        test_loss, test_correct, test_total = r["loss"], r["correct"], r["total"]
+        # Headline: the val-tuned cut-off; the default (> 0.5) alongside.
+        inter, pred, gt = r["tuned_inter"], r["tuned_pred_area"], r["gt_area"]
+        test_loss, test_correct, test_total = (
+            r["loss"],
+            r["tuned_correct"],
+            r["total"],
+        )
 
         fold_dice = (2 * inter + eps) / (pred + gt + eps)
         test_acc = test_correct / test_total if test_total > 0 else 0.0
+        dice_default = (2 * r["inter"] + eps) / (r["pred_area"] + gt + eps)
+        acc_default = r["correct"] / test_total if test_total > 0 else 0.0
         det_dice = (2 * r["det_inter"] + eps) / (r["det_pred_area"] + gt + eps)
         det_acc = r["det_correct"] / test_total if test_total > 0 else 0.0
         box_iou, box_hit = box_iou_summary(r["box_ious"])
@@ -974,6 +1100,14 @@ def main() -> int:
             "box_iou_hits": int(sum(v >= 0.5 for v in r["box_ious"])),
             "correct": test_correct,
             "total": test_total,
+            "threshold": cut[0],
+            "min_area": cut[1],
+            "cutoff_tuning": tuned,
+            "dice_default": dice_default,
+            "acc_default": acc_default,
+            "intersection_default": r["inter"],
+            "pred_area_default": r["pred_area"],
+            "correct_default": r["correct"],
             "detector_correct": r["det_correct"],
             "selected_epoch": info["selected_epoch"],
             "stopped_epoch": info["stopped_epoch"],
@@ -994,6 +1128,7 @@ def main() -> int:
         write_rows_csv(rows, args.output / f"fold_{fold}_test_images.csv")
         diag = diagnose(rows)
         record["diagnostic"] = diag
+        record["diagnostic_default_cutoff"] = diagnose(rows, head_key="head_default")
         record["example_images"] = save_example_grid(
             rows, r["thumbs"], args.output / f"fold_{fold}_examples.png"
         )
@@ -1005,16 +1140,24 @@ def main() -> int:
         print(
             f" fold {fold} test loss {test_loss:.4f} | selected epoch "
             f"{info['selected_epoch']}\n"
-            f"   head     | dice {fold_dice:.4f} | acc (mask-derived) {test_acc:.4f}\n"
-            f"   detector | dice {det_dice:.4f} | acc (mask-derived) {det_acc:.4f}\n"
+            f"   head, tuned cut-off   | dice {fold_dice:.4f} | acc (mask-derived) "
+            f"{test_acc:.4f}\n"
+            f"   head, default (>0.5)  | dice {dice_default:.4f} | acc (mask-derived) "
+            f"{acc_default:.4f}\n"
+            f"   detector              | dice {det_dice:.4f} | acc (mask-derived) {det_acc:.4f}\n"
             f"   detector box IoU {box_iou:.4f} | IoU>=0.5 {box_hit:.4f} "
             f"(n={len(r['box_ious'])} tumour images)"
         )
+        print("   head (val-tuned cut-off) vs detector:")
         print(format_table(diag))
         for key, value in (
             ("test_loss", test_loss),
             ("test_dice", fold_dice),
             ("test_acc", test_acc),
+            ("test_dice_default_cutoff", dice_default),
+            ("test_acc_default_cutoff", acc_default),
+            ("cutoff_threshold", cut[0]),
+            ("cutoff_min_area", cut[1]),
             ("detector_dice", det_dice),
             ("detector_acc", det_acc),
             ("test_box_iou", box_iou),
@@ -1052,6 +1195,9 @@ def main() -> int:
             all_rows += read_rows_csv(csv_path)
     if all_rows:
         report["diagnostic"] = diagnose(all_rows)
+        report["diagnostic_default_cutoff"] = diagnose(
+            all_rows, head_key="head_default"
+        )
         for key, value in mlflow_metrics(report["diagnostic"], "diag_").items():
             mlrun.log_metric(key, value)
     (args.output / "pooled_metrics.json").write_text(json.dumps(report, indent=2))
@@ -1060,6 +1206,8 @@ def main() -> int:
     for key in (
         "pooled_dice",
         "pooled_acc",
+        "pooled_dice_default_cutoff",
+        "pooled_acc_default_cutoff",
         "pooled_detector_dice",
         "pooled_detector_acc",
         "pooled_box_iou",
@@ -1074,9 +1222,11 @@ def main() -> int:
 
     print(f"\npooled over the test sets of folds {sorted(per_fold)}")
     print(
-        f"  head     | dice {report['pooled_dice']:.4f} | acc (mask-derived) "
-        f"{report['pooled_acc']:.4f}\n"
-        f"  detector | dice {report['pooled_detector_dice']:.4f} | acc "
+        f"  head, tuned cut-off   | dice {report['pooled_dice']:.4f} | acc "
+        f"(mask-derived) {report['pooled_acc']:.4f}\n"
+        f"  head, default (>0.5)  | dice {report['pooled_dice_default_cutoff']:.4f} "
+        f"| acc (mask-derived) {report['pooled_acc_default_cutoff']:.4f}\n"
+        f"  detector              | dice {report['pooled_detector_dice']:.4f} | acc "
         f"(mask-derived) {report['pooled_detector_acc']:.4f}\n"
         f"  detector box IoU {report['pooled_box_iou']:.4f} | IoU>=0.5 "
         f"{report['pooled_box_iou_at_0.5']:.4f} (n={report['pooled_box_iou_n']} "
@@ -1085,9 +1235,12 @@ def main() -> int:
     print(f"mean +/- SD across folds (n={len(per_fold)}, sample SD)")
     for name, stats in report["across_folds"].items():
         sd = "n/a" if stats["sd"] is None else f"{stats['sd']:.4f}"
-        print(f"  {name:22s} {stats['mean']:.4f} +/- {sd}")
+        print(f"  {name:32s} {stats['mean']:.4f} +/- {sd}")
     if "diagnostic" in report:
-        print(f"head vs detector, all test images of folds {sorted(per_fold)}")
+        print(
+            "head (val-tuned cut-off) vs detector, all test images of folds "
+            f"{sorted(per_fold)}"
+        )
         print(format_table(report["diagnostic"]))
     print(f"metrics written to {args.output / 'pooled_metrics.json'}")
     print(f"per-fold table written to {args.output / 'per_fold_metrics.csv'}")

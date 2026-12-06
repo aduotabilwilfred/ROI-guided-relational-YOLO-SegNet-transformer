@@ -24,6 +24,8 @@ ROW_FIELDS = (
     "gt_area",
     "head_area",
     "head_inter",
+    "head_default_area",
+    "head_default_inter",
     "detector_area",
     "detector_inter",
 )
@@ -40,7 +42,9 @@ def _pooled(inter: np.ndarray, area: np.ndarray, gt: np.ndarray) -> float | None
     return 2.0 * float(inter.sum()) / denom if denom > 0 else None
 
 
-def diagnose(rows: list[dict], presence_min_pixels: int = 20) -> dict:
+def diagnose(
+    rows: list[dict], presence_min_pixels: int = 20, head_key: str = "head"
+) -> dict:
     """
     Head vs detector on the same images.
 
@@ -53,11 +57,15 @@ def diagnose(rows: list[dict], presence_min_pixels: int = 20) -> dict:
       per_image   : on tumour images, how often the head's Dice is higher,
                     lower or equal (within 1e-6) to the detector's.
       by_size     : pooled Dice per tercile of ground-truth area.
+
+    head_key picks the head's columns: "head" (the val-tuned cut-off) or
+    "head_default" (probability > 0.5).
     """
+    keys = {"head": head_key, "detector": "detector"}
     gt = np.array([r["gt_area"] for r in rows], dtype=np.float64)
     tumour = gt > 0
-    area = {m: np.array([r[f"{m}_area"] for r in rows], float) for m in MODELS}
-    inter = {m: np.array([r[f"{m}_inter"] for r in rows], float) for m in MODELS}
+    area = {m: np.array([r[f"{keys[m]}_area"] for r in rows], float) for m in MODELS}
+    inter = {m: np.array([r[f"{keys[m]}_inter"] for r in rows], float) for m in MODELS}
     found = {m: area[m] > presence_min_pixels for m in MODELS}
     dice = {m: _dice(inter[m], area[m], gt) for m in MODELS}
 
@@ -68,6 +76,7 @@ def diagnose(rows: list[dict], presence_min_pixels: int = 20) -> dict:
         "n_tumour": n_tum,
         "n_normal": n_norm,
         "presence_min_pixels": presence_min_pixels,
+        "head_columns": head_key,
         "both_found": {"n": int(both.sum())},
         "missed": {},
         "false_alarm": {},
