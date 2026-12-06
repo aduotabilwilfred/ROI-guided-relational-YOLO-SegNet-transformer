@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import inspect
+import json
+import os
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -111,61 +115,143 @@ class FHEO:
         self.cfg = cfg or FHEOConfig()
         self.rng = np.random.default_rng(self.cfg.seed)
 
-    def _evaluate(self, vec: np.ndarray) -> float:
-        return self.fitness(self.space.decode(vec))
+    def _evaluate(self, vec: np.ndarray, index: int) -> float:
+        params = self.space.decode(vec)
+        try:
+            sig = inspect.signature(self.fitness)
+            takes_index = len(sig.parameters) >= 2
+        except (TypeError, ValueError):
+            takes_index = False
+        return self.fitness(params, index) if takes_index else self.fitness(params)
 
-    def optimise(self) -> FHEOResult:
-        dim = self.space.dim
+    def _update_positions(self, pop: np.ndarray, fitness: np.ndarray, t: int) -> None:
+        """One Fire Hawk + Election Optimizer move of the whole population."""
         n = self.cfg.population
-        pop = self.rng.random((n, dim))
-        fitness = np.array([self._evaluate(v) for v in pop])
-
-        best_idx = int(fitness.argmax())
-        best_vec = pop[best_idx].copy()
-        best_fit = float(fitness[best_idx])
-        history = [best_fit]
-
         n_fh = max(1, int(n * self.cfg.fire_hawk_fraction))
+        order = fitness.argsort()[::-1]
+        fire_hawks = order[:n_fh]
+        prey = order[n_fh:]
+        global_best = pop[order[0]].copy()
 
-        for t in range(self.cfg.iterations):
-            order = fitness.argsort()[::-1]
-            fire_hawks = order[:n_fh]
-            prey = order[n_fh:]
-            global_best = pop[order[0]].copy()
+        #  Fire Hawk phase
+        for i in fire_hawks:
+            other = pop[self.rng.choice(fire_hawks)]
+            r1, r2 = self.rng.random(), self.rng.random()
+            pop[i] = pop[i] + r1 * (global_best - pop[i]) + r2 * (other - pop[i])
+            pop[i] = np.clip(pop[i], 0.0, 1.0)
+        for j in prey:
+            # prey move toward a safe location: the mean of the fire hawks
+            safe = pop[fire_hawks].mean(axis=0)
+            r = self.rng.random()
+            pop[j] = np.clip(pop[j] + r * (safe - pop[j]), 0.0, 1.0)
 
-            #  Fire Hawk phase
-            for i in fire_hawks:
-                other = pop[self.rng.choice(fire_hawks)]
-                r1, r2 = self.rng.random(), self.rng.random()
-                pop[i] = pop[i] + r1 * (global_best - pop[i]) + r2 * (other - pop[i])
-                pop[i] = np.clip(pop[i], 0.0, 1.0)
-            for j in prey:
-                # prey move toward a safe location: the mean of the fire hawks
-                safe = pop[fire_hawks].mean(axis=0)
-                r = self.rng.random()
-                pop[j] = np.clip(pop[j] + r * (safe - pop[j]), 0.0, 1.0)
+        #   Election Optimizer refinement
+        beta = 1.0 - (t / self.cfg.iterations) ** 2
+        mean_pos = pop.mean(axis=0)
+        for i in range(n):
+            opponent = pop[self.rng.integers(n)]
+            alpha = self.rng.random() * 2.0
+            # opponent influence + mean influence, scaled by beta
+            pop[i] = (
+                pop[i]
+                + self.rng.random() * (opponent - pop[i])
+                + alpha * (global_best - pop[i])
+                + beta * self.rng.random() * (mean_pos - pop[i])
+            )
+            pop[i] = np.clip(pop[i], 0.0, 1.0)
 
-            #   Election Optimizer refinement
-            beta = 1.0 - (t / self.cfg.iterations) ** 2
-            mean_pos = pop.mean(axis=0)
+    def optimise(
+        self, state_path: Path | None = None, config: dict | None = None
+    ) -> FHEOResult:
+        """
+        Run the search; with state_path, resumable.
+
+        The state (population, scores so far, generation, best, history and
+        the optimiser's RNG state) is written atomically after every finished
+        candidate and at the start of every generation. A rerun with the same
+        config continues from it: finished candidates are not redone, and a
+        candidate cut off mid-training is redone from scratch. Position
+        updates use only this optimiser's RNG, and each candidate's fitness
+        call gets its global index (generation * population + i), so a
+        resumed run makes the same moves as an uninterrupted one.
+        """
+        n, dim = self.cfg.population, self.space.dim
+        total = n * (self.cfg.iterations + 1)
+        state = _load_state(state_path, config)
+        if state is None:
+            pop = self.rng.random((n, dim))
+            gen, scores = 0, [None] * n
+            best_vec, best_fit, history = None, -np.inf, []
+            evaluated: list[dict] = []
+            self._save(
+                state_path,
+                config,
+                pop,
+                gen,
+                scores,
+                best_vec,
+                best_fit,
+                history,
+                evaluated,
+            )
+        else:
+            self.rng.bit_generator.state = state["rng"]
+            pop = np.array(state["pop"], dtype=np.float64)
+            gen, scores = state["generation"], state["scores"]
+            best_vec = (
+                None if state["best_vec"] is None else np.array(state["best_vec"])
+            )
+            best_fit = state["best_fit"] if state["best_fit"] is not None else -np.inf
+            history, evaluated = state["history"], state["evaluated"]
+            print(f"resumed: {len(evaluated)} of {total} candidates already done")
+
+        while True:
             for i in range(n):
-                opponent = pop[self.rng.integers(n)]
-                alpha = self.rng.random() * 2.0
-                # opponent influence + mean influence, scaled by beta
-                pop[i] = (
-                    pop[i]
-                    + self.rng.random() * (opponent - pop[i])
-                    + alpha * (global_best - pop[i])
-                    + beta * self.rng.random() * (mean_pos - pop[i])
+                if scores[i] is not None:
+                    continue
+                index = gen * n + i
+                scores[i] = float(self._evaluate(pop[i], index))
+                evaluated.append(
+                    {
+                        "index": index,
+                        "generation": gen,
+                        "params": self.space.decode(pop[i]),
+                        "fitness": scores[i],
+                    }
                 )
-                pop[i] = np.clip(pop[i], 0.0, 1.0)
+                self._save(
+                    state_path,
+                    config,
+                    pop,
+                    gen,
+                    scores,
+                    best_vec,
+                    best_fit,
+                    history,
+                    evaluated,
+                )
 
-            fitness = np.array([self._evaluate(v) for v in pop])
+            fitness = np.array(scores, dtype=np.float64)
             it_best = int(fitness.argmax())
-            if fitness[it_best] > best_fit:
+            if gen == 0 or fitness[it_best] > best_fit:
                 best_fit = float(fitness[it_best])
                 best_vec = pop[it_best].copy()
             history.append(best_fit)
+            if gen == self.cfg.iterations:
+                break
+            self._update_positions(pop, fitness, gen)
+            gen, scores = gen + 1, [None] * n
+            self._save(
+                state_path,
+                config,
+                pop,
+                gen,
+                scores,
+                best_vec,
+                best_fit,
+                history,
+                evaluated,
+            )
 
         return FHEOResult(
             best_vector=best_vec,
@@ -173,6 +259,43 @@ class FHEO:
             best_fitness=best_fit,
             history=history,
         )
+
+    def _save(
+        self, path, config, pop, gen, scores, best_vec, best_fit, history, evaluated
+    ):
+        if path is None:
+            return
+        state = {
+            "config": config,
+            "generation": gen,
+            "pop": pop.tolist(),
+            "scores": scores,
+            "best_vec": None if best_vec is None else best_vec.tolist(),
+            "best_fit": None if best_vec is None else best_fit,
+            "history": history,
+            "evaluated": evaluated,
+            "rng": self.rng.bit_generator.state,
+        }
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(state, indent=1))
+        os.replace(tmp, path)
+
+
+def _load_state(path: Path | None, config: dict | None) -> dict | None:
+    """The saved FHEO state at path, or None; refuses a different config."""
+    if path is None or not Path(path).exists():
+        return None
+    state = json.loads(Path(path).read_text())
+    if state.get("config") != config:
+        raise SystemExit(
+            f"{path} holds an FHEO run with different settings:\n"
+            f"  saved:   {state.get('config')}\n  current: {config}\n"
+            "Rerun with the saved settings to resume, or move the state file "
+            "away to start a new search."
+        )
+    return state
 
 
 def tune_relational_head(
@@ -185,6 +308,7 @@ def tune_relational_head(
     space: SearchSpace = None,
     final_epochs: int = 50,
     augment: bool = True,
+    state_path: Path | None = None,
 ) -> FHEOResult:
     """
     Run FHEO with training-based fitness on one fold.
@@ -208,11 +332,29 @@ def tune_relational_head(
     """
     from dataclasses import replace
 
-    from train import accumulate_fold_dice, train_one_fold
+    from train import accumulate_fold_dice, seed_everything, train_one_fold
 
     space = space or default_search_space()
+    cfg = cfg or FHEOConfig()
+    # Everything that decides the search; a state file saved under any other
+    # settings is refused rather than mixed in.
+    config = {
+        "fold_dir": str(fold_dir),
+        "weights": str(weights),
+        "weights_bytes": Path(weights).stat().st_size,
+        "fheo": asdict(cfg),
+        "space": [asdict(p) for p in space.params],
+        "eval_epochs": eval_epochs,
+        "final_epochs": final_epochs,
+        "augment": augment,
+        "image_size": base_cfg.image_size,
+    }
 
-    def fitness(params: dict) -> float:
+    def fitness(params: dict, index: int) -> float:
+        # Seed each candidate from (search seed, candidate index): its weights,
+        # shuffling and augmentation are the same whether it runs in one go or
+        # after a resume.
+        seed_everything(cfg.seed * 100_003 + index)
         cfg_candidate = replace(
             base_cfg,
             embed_dim=int(params["embed_dim"]),
@@ -245,7 +387,7 @@ def tune_relational_head(
         )
         return (2 * inter + 1e-7) / (pred + gt + 1e-7)
 
-    return FHEO(space, fitness, cfg).optimise()
+    return FHEO(space, fitness, cfg).optimise(state_path=state_path, config=config)
 
 
 def parse_args():
@@ -324,6 +466,9 @@ def main():
         cfg=fheo_cfg,
         final_epochs=args.final_epochs,
         augment=args.augment,
+        # Written after every candidate; a rerun with the same settings
+        # resumes from it.
+        state_path=Path(args.output).parent / "fheo_state.json",
     )
 
     out = Path(args.output)

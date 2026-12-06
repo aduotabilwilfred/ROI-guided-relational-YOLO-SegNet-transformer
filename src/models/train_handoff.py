@@ -161,13 +161,21 @@ class FrozenYOLOFeatures(nn.Module):
         (all zero when nothing is detected).
         """
         size = mask_size or self.imgsz
-        results = self.yolo.predict(
-            image_paths,
-            imgsz=self.imgsz,
-            conf=self.conf,
-            retina_masks=True,
-            verbose=False,
-        )
+        # Ultralytics predict sets torch's CPU thread count to 1 on first use;
+        # restore it, so training runs the same before and after the first
+        # predict (thread count changes float summation order, which made
+        # identical seeded runs differ).
+        threads = torch.get_num_threads()
+        try:
+            results = self.yolo.predict(
+                image_paths,
+                imgsz=self.imgsz,
+                conf=self.conf,
+                retina_masks=True,
+                verbose=False,
+            )
+        finally:
+            torch.set_num_threads(threads)
         boxes, scores, masks = [], [], []
         for r in results:
             if r.boxes is None or len(r.boxes) == 0:

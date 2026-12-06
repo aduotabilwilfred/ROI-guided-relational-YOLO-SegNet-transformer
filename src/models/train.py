@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import random
 import sys
 import time
 from dataclasses import asdict, replace
@@ -193,7 +194,10 @@ class FoldImageDataset(Dataset):
         label_path = self.labels_dir / f"{path.stem}.txt"
         polys = self._polygons(label_path)
         if self.augment:
-            img, polys = self._augment(img, polys, np.random.default_rng())
+            # Drawn from torch's RNG, so a seeded (or resumed) run augments
+            # the same way every time.
+            seed = int(torch.randint(0, 2**31 - 1, (1,)).item())
+            img, polys = self._augment(img, polys, np.random.default_rng(seed))
             rgb = np.repeat(img[None], 3, axis=0).astype(np.float32) / 255.0
         mask = self._rasterise(polys)
         gt_box = self._first_polygon_box(polys, mask)
@@ -204,6 +208,13 @@ class FoldImageDataset(Dataset):
             "gt_box": torch.from_numpy(gt_box),
             "has_box": bool(gt_box[2] > gt_box[0]),
         }
+
+
+def seed_everything(seed: int) -> None:
+    """Seed Python, NumPy and torch (CPU and CUDA) random generators."""
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+    torch.manual_seed(seed)
 
 
 def collate(batch: list[dict]) -> dict:
