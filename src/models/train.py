@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import sys
 import time
@@ -217,6 +218,33 @@ def seed_everything(seed: int) -> None:
     torch.manual_seed(seed)
 
 
+def get_rng_state() -> dict:
+    """Python, NumPy and torch (CPU and CUDA) RNG states, for resuming."""
+    return {
+        "python": random.getstate(),
+        "numpy": np.random.get_state(),
+        "torch": torch.get_rng_state(),
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+    }
+
+
+def set_rng_state(state: dict) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.set_rng_state(state["torch"].cpu())
+    if state["cuda"] and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all([s.cpu() for s in state["cuda"]])
+
+
+def atomic_torch_save(obj, path: Path) -> None:
+    """torch.save to a temporary file, then rename, so a kill mid-write
+    never leaves a broken file behind."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 def collate(batch: list[dict]) -> dict:
     return {
         "image": torch.stack([b["image"] for b in batch]),
@@ -253,6 +281,7 @@ def train_one_fold(
     schedule_epochs: int | None = None,
     patience: int = 0,
     augment: bool = True,
+    resume_path: Path | None = None,
 ) -> tuple[torch.nn.Module, FrozenYOLOFeatures, dict]:
     """
     Train the head on the fold's train subsets and return (head, detector, info).
@@ -278,6 +307,12 @@ def train_one_fold(
     it to the final run's epoch count while training a candidate for fewer
     epochs, so a candidate sees exactly the learning rates of the final
     run's first epochs rather than a schedule squeezed into a few epochs.
+
+    With resume_path, a resumable checkpoint (weights, optimiser, scheduler,
+    best epoch so far, histories, RNG states, and the settings it was trained
+    with) is written there atomically after every epoch, and an existing one
+    is resumed from the next epoch. A checkpoint from different settings is
+    refused.
     """
     detector = FrozenYOLOFeatures(str(weights), imgsz=cfg.image_size)
     detector.model.to(device)
@@ -310,8 +345,50 @@ def train_one_fold(
     val_history: list[float] = []
     lr_history: list[float] = []
     stopped_epoch = 0
+    start_epoch, done = 0, False
+    settings = {
+        "fold_dir": str(fold_dir),
+        "weights": str(weights),
+        "head_config": asdict(cfg),
+        "epochs": epochs,
+        "schedule_epochs": schedule_epochs,
+        "batch_size": batch_size,
+        "lr": lr,
+        "pos_weight": pos_weight,
+        "select_on_val": select_on_val,
+        "patience": patience,
+        "augment": augment,
+    }
+    if resume_path is not None and Path(resume_path).exists():
+        ck = torch.load(resume_path, map_location=device, weights_only=False)
+        if ck["settings"] != settings:
+            raise SystemExit(
+                f"{resume_path} was saved with different settings:\n"
+                f"  saved:   {ck['settings']}\n  current: {settings}\n"
+                "Rerun with the saved settings to resume, or delete the file "
+                "to start this fold again."
+            )
+        head.load_state_dict(ck["head"])
+        opt.load_state_dict(ck["optimizer"])
+        sched.load_state_dict(ck["scheduler"])
+        best_state, best_val, best_epoch = (
+            ck["best_state"],
+            ck["best_val"],
+            ck["best_epoch"],
+        )
+        val_history, lr_history = ck["val_history"], ck["lr_history"]
+        start_epoch = stopped_epoch = ck["epoch"]
+        done = ck["stopped"]
+        set_rng_state(ck["rng"])
+        print(
+            f" fold {fold_dir.name} | resumed from {resume_path}: {start_epoch} of "
+            f"{epochs} epochs done, best val dice {best_val:.4f} at epoch "
+            f"{best_epoch}" + (" (training had already stopped)" if done else "")
+        )
 
-    for epoch in range(epochs):
+    for epoch in range(start_epoch, epochs):
+        if done:
+            break
         head.train()  # evaluate_fold leaves it in eval mode
         start = time.time()
         running = 0.0
@@ -401,7 +478,28 @@ def train_one_fold(
             mlrun.log_metric(f"fold_{fold_idx}_train_acc", train_acc, step=epoch)
 
         stopped_epoch = epoch + 1
-        if select_on_val and patience > 0 and stopped_epoch - best_epoch >= patience:
+        stop = bool(
+            select_on_val and patience > 0 and stopped_epoch - best_epoch >= patience
+        )
+        if resume_path is not None:
+            atomic_torch_save(
+                {
+                    "settings": settings,
+                    "epoch": stopped_epoch,
+                    "stopped": stop,
+                    "head": head.state_dict(),
+                    "optimizer": opt.state_dict(),
+                    "scheduler": sched.state_dict(),
+                    "best_state": best_state,
+                    "best_val": best_val,
+                    "best_epoch": best_epoch,
+                    "val_history": val_history,
+                    "lr_history": lr_history,
+                    "rng": get_rng_state(),
+                },
+                resume_path,
+            )
+        if stop:
             if stopped_epoch < epochs:
                 print(
                     f" fold {fold_dir.name} | early stop after epoch {stopped_epoch}: "
@@ -575,6 +673,22 @@ def evaluate_fold(
     if collect_images:
         out["rows"], out["thumbs"] = rows, thumbs
     return out
+
+
+def load_finished_head(head_path: Path, weights: Path, device: str):
+    """Rebuild a saved head, its detector, training record and cut-off."""
+    ck = torch.load(head_path, map_location=device, weights_only=False)
+    if "info" not in ck:
+        raise SystemExit(
+            f"{head_path} has no training record (saved by an older version); "
+            "delete it to retrain this fold"
+        )
+    cfg = HeadConfig(**ck["head_config"])
+    head = buildHead(cfg).to(device)
+    head.load_state_dict(ck["head_state_dict"])
+    detector = FrozenYOLOFeatures(str(weights), imgsz=cfg.image_size)
+    detector.model.to(device)
+    return head, detector, ck["info"], ck["cutoff_tuning"], cfg
 
 
 @torch.no_grad()
@@ -818,6 +932,12 @@ def parse_args() -> argparse.Namespace:
         "already selected on val, this only saves time",
     )
     parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="each fold's head training is seeded with seed + fold",
+    )
+    parser.add_argument(
         "--allow-fheo-leak",
         action="store_true",
         help="use FHEO params tuned on another fold (test images leak)",
@@ -1015,63 +1135,94 @@ def main() -> int:
             embed_dim=hp["embed_dim"],
             dropout=hp["dropout"],
         )
+        head_path = args.output / f"head_fold{fold}.pth"
+        metrics_path = args.output / f"fold_{fold}_metrics.json"
+        resume_path = args.output / f"head_fold{fold}_resume.pth"
+        if head_path.exists() and metrics_path.exists():
+            print(
+                f"=== fold {fold}: already finished ({head_path.name} and "
+                f"{metrics_path.name} exist), skipping"
+            )
+            continue
         print(f"=== training relational head, fold {fold} ==")
         print("hyperparameters (source: flag > fheo > default)")
         if args.fheo_params is not None:
             print(f"  fheo file: {fheo_params_path(args, fold)}")
         for name, value in hp.items():
             print(f"  {name}: {value} ({hp_source[name]})")
-        head, detector, info = train_one_fold(
-            fold_dir=fold_dir,
-            weights=weights,
-            cfg=cfg,
-            device=args.device,
-            epochs=args.epochs,
-            batch_size=args.batch_size,
-            lr=args.lr,
-            mlrun=mlrun,
-            fold_idx=fold,
-            pos_weight=args.pos_weight,
-            select_on_val=args.select_on_val,
-            patience=args.patience,
-            augment=args.augment,
-        )
 
-        t0 = time.time()
-        tuned = tune_cutoffs(
-            head, detector, fold_dir, cfg, args.device, args.batch_size
-        )
-        if tuned is None:
+        if head_path.exists():
+            # Trained and saved, but the test evaluation did not finish.
             print(
-                f"WARNING: {fold_dir / 'val'} has no images; using the default "
-                f"cut-off {DEFAULT_CUTOFF}"
+                f" fold {fold} | found the finished head {head_path}; re-scoring "
+                "test without retraining"
             )
-            tuned = {
-                "threshold": DEFAULT_CUTOFF[0],
-                "min_area": DEFAULT_CUTOFF[1],
-                "val_dice_tuned": None,
-                "val_dice_default": None,
-                "val_images": 0,
-            }
-        tuned["tuning_seconds"] = time.time() - t0
+            head, detector, info, tuned, cfg = load_finished_head(
+                head_path, weights, args.device
+            )
+        else:
+            seed_everything(args.seed + fold)
+            head, detector, info = train_one_fold(
+                fold_dir=fold_dir,
+                weights=weights,
+                cfg=cfg,
+                device=args.device,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                lr=args.lr,
+                mlrun=mlrun,
+                fold_idx=fold,
+                pos_weight=args.pos_weight,
+                select_on_val=args.select_on_val,
+                patience=args.patience,
+                augment=args.augment,
+                resume_path=resume_path,
+            )
+
+            t0 = time.time()
+            tuned = tune_cutoffs(
+                head, detector, fold_dir, cfg, args.device, args.batch_size
+            )
+            if tuned is None:
+                print(
+                    f"WARNING: {fold_dir / 'val'} has no images; using the default "
+                    f"cut-off {DEFAULT_CUTOFF}"
+                )
+                tuned = {
+                    "threshold": DEFAULT_CUTOFF[0],
+                    "min_area": DEFAULT_CUTOFF[1],
+                    "val_dice_tuned": None,
+                    "val_dice_default": None,
+                    "val_images": 0,
+                }
+            tuned["tuning_seconds"] = time.time() - t0
+            if tuned["val_dice_tuned"] is not None:
+                print(
+                    f" fold {fold} cut-off tuned on val: threshold "
+                    f"{tuned['threshold']:.2f}, min area {tuned['min_area']} px "
+                    f"(val Dice {tuned['val_dice_default']:.4f} at default -> "
+                    f"{tuned['val_dice_tuned']:.4f}; {tuned['tuning_seconds']:.0f}s)"
+                )
+            # Weights, cut-off and training record together, so a later
+            # re-score (or a rerun after a crash in the test evaluation)
+            # reproduces them without retraining.
+            atomic_torch_save(
+                {
+                    "head_state_dict": head.state_dict(),
+                    "head_config": asdict(head.cfg),
+                    "cutoff": {
+                        "threshold": tuned["threshold"],
+                        "min_area": tuned["min_area"],
+                    },
+                    "cutoff_tuning": tuned,
+                    "selected_epoch": info["selected_epoch"],
+                    "info": info,
+                    "hyperparameters": hp,
+                },
+                head_path,
+            )
+            resume_path.unlink(missing_ok=True)
         cut = (tuned["threshold"], tuned["min_area"])
-        if tuned["val_dice_tuned"] is not None:
-            print(
-                f" fold {fold} cut-off tuned on val: threshold {cut[0]:.2f}, min "
-                f"area {cut[1]} px (val Dice {tuned['val_dice_default']:.4f} at "
-                f"default -> {tuned['val_dice_tuned']:.4f}; "
-                f"{tuned['tuning_seconds']:.0f}s)"
-            )
-        # Weights and cut-off together, so a later re-score reproduces both.
-        torch.save(
-            {
-                "head_state_dict": head.state_dict(),
-                "head_config": asdict(head.cfg),
-                "cutoff": {"threshold": cut[0], "min_area": cut[1]},
-                "selected_epoch": info["selected_epoch"],
-            },
-            args.output / f"head_fold{fold}.pth",
-        )
 
         r = evaluate_fold(
             head=head,
