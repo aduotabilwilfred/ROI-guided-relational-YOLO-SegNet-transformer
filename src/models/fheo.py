@@ -53,8 +53,8 @@ def default_search_space() -> SearchSpace:
     """
     The paper's stated FHEO search ranges (Eqs. text): lr 1e-5..1e-2,
     batch 8..32 (capped at 12 here for GPU memory), dropout 0.1..0.5,
-    embedding dim 128..512. These four are
-    the whole search; the head has no other tunable part.
+    embedding dim 128..512, plus the BCE pos_weight (2..55), which the
+    paper does not tune.
     """
     return SearchSpace(
         [
@@ -67,6 +67,10 @@ def default_search_space() -> SearchSpace:
             Param("dropout", 0.1, 0.5),
             # Multiples of 8: the RTrB needs embed_dim divisible by num_heads.
             Param("embed_dim", 128, 512, is_int=True, multiple_of=8),
+            # Deviation: the paper does not tune the BCE weight on tumour
+            # pixels. 55 (the fixed value so far) prevents collapse to empty
+            # masks but drives false alarms; search 2-55 log-uniform per fold.
+            Param("pos_weight", 2.0, 55.0, log_scale=True),
         ]
     )
 
@@ -179,7 +183,6 @@ def tune_relational_head(
     eval_epochs: int = 10,
     cfg: FHEOConfig = None,
     space: SearchSpace = None,
-    pos_weight: float = 55.0,
     final_epochs: int = 50,
     augment: bool = True,
 ) -> FHEOResult:
@@ -192,9 +195,9 @@ def tune_relational_head(
     so the result is only valid for this same fold: every other fold has
     this fold's train or val images as its test set. Tune each fold
     separately and give each fold's final run its own parameters. Reduced epochs keep each evaluation affordable; the winner
-    is then trained fully by the normal training loop. pos_weight must match
-    the final run's (train.py --pos-weight) so candidates are ranked under the
-    same segmentation objective. Each candidate trains for eval_epochs with
+    is then trained fully by the normal training loop. Each candidate also
+    carries its own BCE pos_weight, which train.py then uses through
+    --fheo-params, so tuning and the final run share the objective. Each candidate trains for eval_epochs with
     the first eval_epochs of the final run's cosine schedule (T_max =
     final_epochs, train.py's --epochs), so a high peak lr is judged at the
     rates it will actually run at, not decayed to zero within eval_epochs.
@@ -223,7 +226,7 @@ def tune_relational_head(
             epochs=eval_epochs,
             batch_size=int(params["batch_size"]),
             lr=float(params["lr"]),
-            pos_weight=pos_weight,
+            pos_weight=float(params["pos_weight"]),
             schedule_epochs=final_epochs,
             augment=augment,
         )
@@ -238,7 +241,7 @@ def tune_relational_head(
             device,
             batch_size=int(params["batch_size"]),
             role="val",
-            pos_weight=pos_weight,
+            pos_weight=float(params["pos_weight"]),
         )
         return (2 * inter + 1e-7) / (pred + gt + 1e-7)
 
@@ -294,12 +297,6 @@ def parse_args():
         "use the first --eval-epochs of that cosine schedule",
     )
     parser.add_argument("--image-size", type=int, default=512)
-    parser.add_argument(
-        "--pos-weight",
-        type=float,
-        default=55.0,
-        help="BCE weight on tumour pixels; must match train.py's --pos-weight",
-    )
     parser.add_argument("--seed", type=int, default=42)
     return parser.parse_args()
 
@@ -325,7 +322,6 @@ def main():
         device=args.device,
         eval_epochs=args.eval_epochs,
         cfg=fheo_cfg,
-        pos_weight=args.pos_weight,
         final_epochs=args.final_epochs,
         augment=args.augment,
     )
@@ -340,7 +336,6 @@ def main():
                 # The fold these were tuned on (its train and val subsets);
                 # train.py refuses to use them for any other fold.
                 "fold": Path(args.fold_dir).name,
-                "pos_weight": args.pos_weight,
                 "final_epochs": args.final_epochs,
                 "eval_epochs": args.eval_epochs,
                 "augment": args.augment,

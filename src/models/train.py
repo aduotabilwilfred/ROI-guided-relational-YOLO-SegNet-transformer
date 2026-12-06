@@ -648,12 +648,14 @@ TUNED_DEFAULTS = {
     "batch_size": 16,
     "dropout": 0.0,
     "embed_dim": HeadConfig.embed_dim,
+    "pos_weight": 55.0,
 }
 TUNED_TYPES = {
     "lr": float,
     "batch_size": int,
     "dropout": float,
     "embed_dim": int,
+    "pos_weight": float,
 }
 
 
@@ -812,8 +814,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--pos-weight",
         type=float,
-        default=55.0,
-        help="BCE weight on tumour pixels; 1.0 disables it",
+        default=None,
+        help="BCE weight on tumour pixels (1.0 disables it); default 55, or "
+        "the fold's FHEO value with --fheo-params. Not tuned in the paper",
     )
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
@@ -956,7 +959,6 @@ def main() -> int:
     mlrun.log_params(
         {
             "epochs": args.epochs,
-            "pos_weight": args.pos_weight,
             "image_size": args.image_size,
             "n_folds": args.n_folds,
             "num_heads": HeadConfig.num_heads,
@@ -996,6 +998,7 @@ def main() -> int:
 
         hp, hp_source = fold_hp[fold]
         args.lr, args.batch_size = hp["lr"], hp["batch_size"]
+        args.pos_weight = hp["pos_weight"]
         cfg = HeadConfig(
             image_size=args.image_size,
             embed_dim=hp["embed_dim"],
@@ -1121,7 +1124,6 @@ def main() -> int:
             "hyperparameter_sources": hp_source,
             "settings": {
                 "epochs": args.epochs,
-                "pos_weight": args.pos_weight,
                 "select_on_val": args.select_on_val,
                 "patience": args.patience,
                 "augment": args.augment,
