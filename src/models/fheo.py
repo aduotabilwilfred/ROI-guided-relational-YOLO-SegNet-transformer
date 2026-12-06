@@ -52,17 +52,18 @@ class SearchSpace:
 def default_search_space() -> SearchSpace:
     """
     The paper's stated FHEO search ranges (Eqs. text): lr 1e-5..1e-2,
-    batch 8..32 (capped at 16 here for GPU memory), dropout 0.1..0.5,
+    batch 8..32 (capped at 12 here for GPU memory), dropout 0.1..0.5,
     embedding dim 128..512. These four are
     the whole search; the head has no other tunable part.
     """
     return SearchSpace(
         [
             Param("lr", 1e-5, 1e-2, log_scale=True),
-            # Hardware cap, not the paper's choice: the paper searches 8-32,
-            # but batch 32 at embed_dim 512 needs roughly 20 GB (CPU estimate), over a
-            # 16 GB Kaggle T4/P100 has. 8-16 fits.
-            Param("batch_size", 8, 16, is_int=True),
+            # Hardware cap, not the paper's choice: the paper searches 8-32.
+            # The head needs about 0.65 GB per image at embed_dim 512 (CPU
+            # estimate), and the yolov8s detector shares the 15 GB T4, so
+            # batch 16 at large embed_dim is too close to the limit; 8-12 fits.
+            Param("batch_size", 8, 12, is_int=True),
             Param("dropout", 0.1, 0.5),
             # Multiples of 8: the RTrB needs embed_dim divisible by num_heads.
             Param("embed_dim", 128, 512, is_int=True, multiple_of=8),

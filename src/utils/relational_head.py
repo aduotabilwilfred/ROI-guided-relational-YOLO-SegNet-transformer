@@ -14,7 +14,9 @@ from utils.rtrb import RelationalTransformerBlock
 @dataclass
 class HeadConfig:
     image_size: int = 512
-    backbone_channels: tuple = (64, 128, 256)  # P3, P4, P5 (nano YOLOv8)
+    # P3, P4, P5 widths; train_one_fold sets them (and stride4_channels)
+    # from the loaded detector. Defaults are YOLOv8n's.
+    backbone_channels: tuple = (64, 128, 256)
     embed_dim: int = 128
     num_heads: int = 8
     # Unused: no module reads it (efficient_attention is not part of the

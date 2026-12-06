@@ -270,8 +270,12 @@ def train_one_fold(
     """
     detector = FrozenYOLOFeatures(str(weights), imgsz=cfg.image_size)
     detector.model.to(device)
-    if cfg.use_stride4:
-        cfg = replace(cfg, stride4_channels=detector.stride4_channels)
+    # Feature widths come from the detector actually loaded (n, s, m, ...).
+    cfg = replace(
+        cfg,
+        backbone_channels=detector.source_channels,
+        stride4_channels=detector.stride4_channels,
+    )
     head = buildHead(cfg).to(device)
     opt = torch.optim.AdamW(head.parameters(), lr=lr)
     # Cosine annealing from lr to 0 over the run, as in the paper.
@@ -1048,7 +1052,7 @@ def main() -> int:
         torch.save(
             {
                 "head_state_dict": head.state_dict(),
-                "head_config": asdict(cfg),
+                "head_config": asdict(head.cfg),
                 "cutoff": {"threshold": cut[0], "min_area": cut[1]},
                 "selected_epoch": info["selected_epoch"],
             },

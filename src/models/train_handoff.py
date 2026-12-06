@@ -53,14 +53,8 @@ def _find_segment_source_layers(model: nn.Module) -> list[int]:
 
 
 @torch.no_grad()
-def _find_stride4_layer(model: nn.Module, probe: int = 64) -> tuple[int, int]:
-    """
-    Index and channel count of the last layer whose output is at stride 4.
-
-    Runs one small dummy image through the model and reads every layer's
-    output size. In YOLOv8 that is the backbone's first C2f block (index 2,
-    32 channels in the nano model); the neck never returns to stride 4.
-    """
+def _probe_layer_sizes(model: nn.Module, probe: int = 64) -> dict[int, tuple[int, int]]:
+    """(channels, height) of every layer's output for a probe x probe input."""
     sizes: dict[int, tuple[int, int]] = {}
     hooks = [
         layer.register_forward_hook(
@@ -78,6 +72,19 @@ def _find_stride4_layer(model: nn.Module, probe: int = 64) -> tuple[int, int]:
     finally:
         for h in hooks:
             h.remove()
+    return sizes
+
+
+def _find_stride4_layer(
+    sizes: dict[int, tuple[int, int]], probe: int = 64
+) -> tuple[int, int]:
+    """
+    Index and channel count of the last layer whose output is at stride 4.
+
+    In YOLOv8 that is the backbone's first C2f block (index 2: 32 channels
+    in the nano model, 64 in the small one); the neck never returns to
+    stride 4.
+    """
     stride4 = [idx for idx, (_, hgt) in sizes.items() if hgt == probe // 4]
     if not stride4:
         raise RuntimeError("no stride-4 layer found in model")
@@ -106,7 +113,12 @@ class FrozenYOLOFeatures(nn.Module):
         self.conf = conf
         self.imgsz = imgsz
         self.source_layers = _find_segment_source_layers(self.model)
-        self.stride4_layer, self.stride4_channels = _find_stride4_layer(self.model)
+        # Read the feature widths from the loaded model, so any YOLOv8-seg
+        # size (n/s/m/...) works: P3/P4/P5 are 64/128/256 channels for n,
+        # 128/256/512 for s.
+        sizes = _probe_layer_sizes(self.model)
+        self.source_channels = tuple(sizes[idx][0] for idx in self.source_layers)
+        self.stride4_layer, self.stride4_channels = _find_stride4_layer(sizes)
 
         self._feats: dict = {}
         for idx in [*self.source_layers, self.stride4_layer]:
