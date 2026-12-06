@@ -54,7 +54,7 @@ stages:
       - outputs/ultralytics_folds
 
   train_detector:
-    cmd: python src/models/train_folds.py --manifest outputs/folds/cv_manifest.csv --folds-root outputs/ultralytics_folds --project runs/segment_cv --imgsz 512
+    cmd: python src/models/train_folds.py --manifest outputs/folds/cv_manifest.csv --folds-root outputs/ultralytics_folds --project runs/segment_cv --model yolov8s-seg.pt --imgsz 512
     deps:
       - outputs/ultralytics_folds
       - outputs/folds/cv_manifest.csv

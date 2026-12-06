@@ -21,11 +21,15 @@ except ImportError:
     from src.data.make_folds import cv_roles, load_manifest
 
 
-PAPER_TRAIN_ARGS = {
+# Stage-1 training settings. Mostly the paper's (AdamW, cosine schedule,
+# 512 px, batch 16, 50 epochs, rotation/flip/scale/brightness augmentation);
+# lr0, mosaic and translate deliberately differ from it for a stronger
+# detector (the user's choice, not the paper's).
+DETECTOR_TRAIN_ARGS = {
     "epochs": 50,
     "batch": 16,
     "optimizer": "AdamW",
-    "lr0": 1e-4,
+    "lr0": 1e-3,  # deviation: paper 1e-4
     "lrf": 0.01,
     "cos_lr": True,
     "imgsz": 512,
@@ -36,11 +40,11 @@ PAPER_TRAIN_ARGS = {
     "hsv_h": 0.0,
     "hsv_s": 0.0,
     "flipud": 0.0,
-    "mosaic": 0.0,
+    "mosaic": 0.5,  # deviation: paper lists no mosaic; close_mosaic=10 still applies
     "mixup": 0.0,
     "copy_paste": 0.0,
     "erasing": 0.0,
-    "translate": 0.0,
+    "translate": 0.1,  # deviation: paper lists no translation
     "shear": 0.0,
     "perspective": 0.0,
     "plots": True,
@@ -103,7 +107,7 @@ def train_one_fold(
     # Absolute path: Ultralytics 8.4 nests a relative project under
     # runs/<task>/, so the weights would not be where stage 2 looks.
     project = Path(project).resolve()
-    args = dict(PAPER_TRAIN_ARGS)
+    args = dict(DETECTOR_TRAIN_ARGS)
     args.update(extra)
     model.train(
         data=str(fold_dir / "dataset.yaml"),
@@ -191,8 +195,10 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--model",
-        default="yolov8n-seg.pt",
-        help="YOLOv8-seg architecture or weights to start from",
+        default="yolov8s-seg.pt",
+        help="YOLOv8-seg architecture or weights to start from; default the "
+        "small model (a deliberate deviation for a stronger detector; the "
+        "nano model was used before)",
     )
     parser.add_argument("--project", type=Path, default=Path("runs/segment_cv"))
     parser.add_argument("--device", default="", help="'' auto, 'cpu', '0', '0,1' etc.")

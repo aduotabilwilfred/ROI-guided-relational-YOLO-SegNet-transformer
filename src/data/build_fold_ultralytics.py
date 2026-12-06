@@ -214,7 +214,7 @@ def main() -> int:
     print("train one fold with, e.g.:")
     print(
         f"  yolo segment train data={args.output_dir}/fold_0/dataset.yaml "
-        f"model=yolov8n-seg.pt imgsz={args.target_size}"
+        f"model=yolov8s-seg.pt imgsz={args.target_size}"
     )
     return 0
 
