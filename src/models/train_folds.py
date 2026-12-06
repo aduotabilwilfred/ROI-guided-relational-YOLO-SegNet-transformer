@@ -96,17 +96,67 @@ def predicted_mask(result, size: int) -> np.ndarray:
     return union
 
 
+def detector_progress(weights_dir: Path) -> tuple[str, int, int]:
+    """
+    State of a fold's detector training from its last.pt.
+
+    Returns (status, epochs_done, epochs_planned) with status "none" (no
+    checkpoint), "partial" (interrupted: Ultralytics keeps the optimiser and
+    the epoch in last.pt while training) or "done" (Ultralytics strips the
+    optimiser and sets epoch to -1 when training ends).
+    """
+    import torch
+
+    last = Path(weights_dir) / "last.pt"
+    if not last.exists():
+        return "none", 0, 0
+    ck = torch.load(last, map_location="cpu", weights_only=False)
+    planned = int(ck.get("train_args", {}).get("epochs", 0))
+    if ck.get("epoch", -1) == -1 and ck.get("optimizer") is None:
+        return "done", planned, planned
+    return "partial", int(ck["epoch"]) + 1, planned
+
+
 def train_one_fold(
     fold_dir: Path, model_arch: str, device: str, project: Path, extra: dict
 ) -> Path:
     """
-    Train one fold and return the path to its best weights."""
+    Train one fold and return the path to its best weights.
+
+    A fold whose training already finished is skipped; one that was
+    interrupted resumes from its last.pt with Ultralytics' resume, which
+    restores the epoch, optimiser and schedule and keeps the original
+    settings (it writes to the absolute project path stored in the
+    checkpoint, so restore runs/ at the same location before resuming).
+    """
     from ultralytics import YOLO
 
-    model = YOLO(model_arch)
     # Absolute path: Ultralytics 8.4 nests a relative project under
     # runs/<task>/, so the weights would not be where stage 2 looks.
     project = Path(project).resolve()
+    weights_dir = project / fold_dir.name / "weights"
+    status, done, planned = detector_progress(weights_dir)
+    if status == "done":
+        print(
+            f"fold {fold_dir.name}: detector already trained ({planned} epochs), skipping"
+        )
+        return weights_dir / "best.pt"
+    if status == "partial":
+        print(
+            f"fold {fold_dir.name}: resuming detector from {weights_dir / 'last.pt'} "
+            f"({done} of {planned} epochs done)"
+        )
+        model = YOLO(str(weights_dir / "last.pt"))
+        resume_args = {k: v for k, v in extra.items() if k in ("workers", "batch")}
+        model.train(
+            resume=True,
+            data=str(fold_dir / "dataset.yaml"),
+            device=device,
+            **resume_args,
+        )
+        return weights_dir / "best.pt"
+
+    model = YOLO(model_arch)
     args = dict(DETECTOR_TRAIN_ARGS)
     args.update(extra)
     model.train(
@@ -117,7 +167,7 @@ def train_one_fold(
         exist_ok=True,
         **args,
     )
-    return project / fold_dir.name / "weights" / "best.pt"
+    return weights_dir / "best.pt"
 
 
 def evaluate_pooled(

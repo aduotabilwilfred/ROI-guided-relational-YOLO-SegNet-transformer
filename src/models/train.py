@@ -1122,6 +1122,21 @@ def main() -> int:
             + "\n  ".join(missing)
             + "\ntrain the YOLOv8 detectors (train_folds.py) first"
         )
+    # best.pt exists from the first epoch on, so also require that the
+    # detector's training finished (Ultralytics sets epoch -1 in last.pt).
+    unfinished = []
+    for k in folds_to_run:
+        last = args.detector_project / f"fold_{k}/weights/last.pt"
+        if last.exists():
+            ck = torch.load(last, map_location="cpu", weights_only=False)
+            if ck.get("epoch", -1) != -1 or ck.get("optimizer") is not None:
+                unfinished.append(f"{last} (stopped after epoch {ck['epoch'] + 1})")
+    if unfinished:
+        raise SystemExit(
+            "detector training did not finish:\n  "
+            + "\n  ".join(unfinished)
+            + "\nrerun train_folds.py for these folds; it resumes from last.pt"
+        )
 
     for fold in folds_to_run:
         fold_dir = args.folds_root / f"fold_{fold}"
