@@ -17,7 +17,7 @@ from torch.utils.data import DataLoader, Dataset
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from models.train_handoff import FrozenYOLOFeatures
-from utils.cutoffs import DEFAULT_CUTOFF, CutoffGrid, apply_cutoff
+from utils.cutoffs import DEFAULT_CUTOFF, GATE_MIN_CONF, CutoffGrid, apply_cutoff
 from utils.head_diagnostics import (
     diagnose,
     format_table,
@@ -539,7 +539,7 @@ def evaluate_fold(
     pos_weight: float = 1.0,
     collect_images: bool = False,
     thumb_size: int = 128,
-    cutoff: tuple[float, int] | None = None,
+    cutoff: tuple[float, int, float] | None = None,
 ) -> dict:
     """
     Evaluate the head and, as a baseline, the frozen detector on one split.
@@ -550,10 +550,12 @@ def evaluate_fold(
     example grid. These reuse the predictions already made here.
 
     The top-level head counts (inter, pred_area, correct) use the default
-    rule, probability > 0.5. With cutoff=(threshold, min_area), tuned on
-    validation by tune_cutoffs, the same probabilities are also scored under
-    that rule (tuned_inter, tuned_pred_area, tuned_correct), and rows and
-    thumbnails carry both.
+    rule, probability > 0.5. With cutoff=(threshold, min_area, gate_conf),
+    tuned on validation by tune_cutoffs, the same probabilities are also
+    scored under that rule (tuned_inter, tuned_pred_area, tuned_correct),
+    and rows and thumbnails carry both. With a gate, the detector runs down
+    to GATE_MIN_CONF for the gate; the head and the detector baseline still
+    use only the detections above its usual confidence.
 
     One predict call per batch gives both the boxes the head uses and the
     detector's own merged masks, so the baseline costs no extra inference.
@@ -590,8 +592,14 @@ def evaluate_fold(
         targets = batch["mask"].unsqueeze(1).to(device)
 
         feats = detector.extract_features(images)
-        dets = detector.detect(batch["path"], mask_size=cfg.image_size)
-        logits = head(feats, dets.boxes)
+        gate = cutoff is not None and cutoff[2] > 0
+        dets = detector.detect(
+            batch["path"],
+            mask_size=cfg.image_size,
+            conf=GATE_MIN_CONF if gate else None,
+        )
+        head_boxes = detector.strong(dets)
+        logits = head(feats, head_boxes)
         loss = seg_objective(logits, targets, pos_weight)
         running_loss += loss.item()
         probs = logits.sigmoid()
@@ -599,7 +607,14 @@ def evaluate_fold(
         if cutoff is not None:
             prob_np = probs[:, 0].float().cpu().numpy()
             tuned = torch.from_numpy(
-                np.stack([apply_cutoff(p, *cutoff) for p in prob_np])
+                np.stack(
+                    [
+                        apply_cutoff(
+                            p, *cutoff, boxes=dets.boxes[j], scores=dets.scores[j]
+                        )
+                        for j, p in enumerate(prob_np)
+                    ]
+                )
             )
             tuned = tuned.float().unsqueeze(1).to(device)
         else:
@@ -631,7 +646,7 @@ def evaluate_fold(
         for i in range(targets.shape[0]):
             if not batch["has_box"][i]:
                 continue
-            boxes = dets.boxes[i]
+            boxes = head_boxes[i]
             if boxes.shape[0] == 0:
                 box_ious.append(0.0)
             else:
@@ -703,9 +718,11 @@ def tune_cutoffs(
     """
     Pick the head's decision cut-off on the fold's VALIDATION split.
 
-    Grid-searches the pixel threshold and the minimum component area
-    (utils.cutoffs) for the highest pooled val Dice, accumulating counts
-    batch by batch, so no probability maps are stored. Only fold_dir/val is
+    Grid-searches the pixel threshold, the minimum component area and the
+    detector local-gate confidence (utils.cutoffs) for the highest pooled
+    val Dice, accumulating counts batch by batch, so no probability maps
+    are stored. The head gets its usual boxes; the gate sees the detector's
+    boxes down to GATE_MIN_CONF. Only fold_dir/val is
     read; there is deliberately no role argument, so the test split cannot
     influence the choice. Returns None when val has no images.
     """
@@ -719,9 +736,9 @@ def tune_cutoffs(
     for batch in loader:
         images = batch["image"].to(device)
         feats = detector.extract_features(images)
-        boxes = detector.detect_boxes(batch["path"])
-        probs = head(feats, boxes).sigmoid()[:, 0].float().cpu().numpy()
-        grid.add(probs, batch["mask"].numpy() > 0)
+        dets = detector.detect(batch["path"], conf=GATE_MIN_CONF)
+        probs = head(feats, detector.strong(dets)).sigmoid()[:, 0].float().cpu().numpy()
+        grid.add(probs, batch["mask"].numpy() > 0, dets.boxes, dets.scores)
     return grid.best()
 
 
@@ -978,6 +995,7 @@ FOLD_CSV_COLUMNS = (
     "acc_default",
     "threshold",
     "min_area",
+    "gate_conf",
     "detector_dice",
     "detector_acc",
     "box_iou",
@@ -1052,7 +1070,9 @@ def summarise_folds(per_fold: dict[int, dict]) -> dict:
         "notes": {
             "acc": "mask-derived: predicted area > 20 px vs non-empty ground truth",
             "cutoff": "head metrics use each fold's val-tuned cut-off (threshold, "
-            "min component area); *_default_cutoff use probability > 0.5",
+            "min component area, detector local-gate confidence: keep only head "
+            "components touching a detector box of at least that confidence, the "
+            "box scaled by 1.5); *_default_cutoff use probability > 0.5",
             "box_iou": "top-confidence detector box vs first-polygon box, "
             "tumour images only; 0.0 when the detector finds no box",
             "sd": "sample standard deviation (ddof=1) across folds",
@@ -1070,7 +1090,7 @@ def write_fold_csv(per_fold: dict[int, dict], path: Path) -> None:
         writer.writerow(FOLD_CSV_COLUMNS)
         for fold in sorted(per_fold):
             r = per_fold[fold]
-            writer.writerow([fold] + [r[c] for c in FOLD_CSV_COLUMNS[1:]])
+            writer.writerow([fold] + [r.get(c, "") for c in FOLD_CSV_COLUMNS[1:]])
 
 
 def main() -> int:
@@ -1154,11 +1174,16 @@ def main() -> int:
         metrics_path = args.output / f"fold_{fold}_metrics.json"
         resume_path = args.output / f"head_fold{fold}_resume.pth"
         if head_path.exists() and metrics_path.exists():
+            if "gate_conf" in json.loads(metrics_path.read_text()):
+                print(
+                    f"=== fold {fold}: already finished ({head_path.name} and "
+                    f"{metrics_path.name} exist), skipping"
+                )
+                continue
             print(
-                f"=== fold {fold}: already finished ({head_path.name} and "
-                f"{metrics_path.name} exist), skipping"
+                f"=== fold {fold}: scored with a cut-off that predates the detector "
+                "gate; re-tuning it on val and re-scoring test (no retraining)"
             )
-            continue
         print(f"=== training relational head, fold {fold} ==")
         print("hyperparameters (source: flag > fheo > default)")
         if args.fheo_params is not None:
@@ -1175,6 +1200,8 @@ def main() -> int:
             head, detector, info, tuned, cfg = load_finished_head(
                 head_path, weights, args.device
             )
+            if "gate_conf" not in tuned:
+                tuned = None  # older cut-off without the gate: tune again below
         else:
             seed_everything(args.seed + fold)
             head, detector, info = train_one_fold(
@@ -1193,7 +1220,9 @@ def main() -> int:
                 augment=args.augment,
                 resume_path=resume_path,
             )
+            tuned = None
 
+        if tuned is None:
             t0 = time.time()
             tuned = tune_cutoffs(
                 head, detector, fold_dir, cfg, args.device, args.batch_size
@@ -1206,6 +1235,7 @@ def main() -> int:
                 tuned = {
                     "threshold": DEFAULT_CUTOFF[0],
                     "min_area": DEFAULT_CUTOFF[1],
+                    "gate_conf": DEFAULT_CUTOFF[2],
                     "val_dice_tuned": None,
                     "val_dice_default": None,
                     "val_images": 0,
@@ -1214,8 +1244,10 @@ def main() -> int:
             if tuned["val_dice_tuned"] is not None:
                 print(
                     f" fold {fold} cut-off tuned on val: threshold "
-                    f"{tuned['threshold']:.2f}, min area {tuned['min_area']} px "
-                    f"(val Dice {tuned['val_dice_default']:.4f} at default -> "
+                    f"{tuned['threshold']:.2f}, min area {tuned['min_area']} px, "
+                    f"detector gate {tuned['gate_conf']:.2f} "
+                    f"(val Dice {tuned['val_dice_default']:.4f} at default, "
+                    f"{tuned['val_dice_best_ungated']:.4f} best without the gate -> "
                     f"{tuned['val_dice_tuned']:.4f}; {tuned['tuning_seconds']:.0f}s)"
                 )
             # Weights, cut-off and training record together, so a later
@@ -1228,6 +1260,7 @@ def main() -> int:
                     "cutoff": {
                         "threshold": tuned["threshold"],
                         "min_area": tuned["min_area"],
+                        "gate_conf": tuned["gate_conf"],
                     },
                     "cutoff_tuning": tuned,
                     "selected_epoch": info["selected_epoch"],
@@ -1237,7 +1270,7 @@ def main() -> int:
                 head_path,
             )
             resume_path.unlink(missing_ok=True)
-        cut = (tuned["threshold"], tuned["min_area"])
+        cut = (tuned["threshold"], tuned["min_area"], tuned["gate_conf"])
 
         r = evaluate_fold(
             head=head,
@@ -1286,6 +1319,7 @@ def main() -> int:
             "total": test_total,
             "threshold": cut[0],
             "min_area": cut[1],
+            "gate_conf": cut[2],
             "cutoff_tuning": tuned,
             "dice_default": dice_default,
             "acc_default": acc_default,
@@ -1341,6 +1375,7 @@ def main() -> int:
             ("test_acc_default_cutoff", acc_default),
             ("cutoff_threshold", cut[0]),
             ("cutoff_min_area", cut[1]),
+            ("cutoff_gate_conf", cut[2]),
             ("detector_dice", det_dice),
             ("detector_acc", det_acc),
             ("test_box_iou", box_iou),

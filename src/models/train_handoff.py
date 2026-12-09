@@ -23,9 +23,10 @@ class Detections:
     masks: list[np.ndarray]
 
 
-def merged_mask(result, size: int) -> np.ndarray:
+def merged_mask(result, size: int, min_conf: float = -1.0) -> np.ndarray:
     """
-    Union of a result's instance masks as one binary (size, size) mask.
+    Union of a result's instance masks (those with confidence > min_conf)
+    as one binary (size, size) mask.
 
     With retina_masks=True the masks are in the image file's own frame; the
     fold images are already letterboxed to size x size, so no resize happens
@@ -35,6 +36,9 @@ def merged_mask(result, size: int) -> np.ndarray:
     if result.masks is None or len(result.masks) == 0:
         return np.zeros((size, size), dtype=np.uint8)
     data = result.masks.data.cpu().numpy()  # (n, h, w)
+    data = data[result.boxes.conf.cpu().numpy() > min_conf]  # predict keeps conf > threshold
+    if len(data) == 0:
+        return np.zeros((size, size), dtype=np.uint8)
     union = (data.sum(axis=0) > 0).astype(np.uint8)
     if union.shape != (size, size):
         union = cv2.resize(union, (size, size), interpolation=cv2.INTER_NEAREST)
@@ -147,7 +151,10 @@ class FrozenYOLOFeatures(nn.Module):
 
     @torch.no_grad()
     def detect(
-        self, image_paths: list[str | np.ndarray], mask_size: int | None = None
+        self,
+        image_paths: list[str | np.ndarray],
+        mask_size: int | None = None,
+        conf: float | None = None,
     ) -> Detections:
         """
         Run Ultralytics predict once and return boxes, scores and merged masks.
@@ -159,6 +166,13 @@ class FrozenYOLOFeatures(nn.Module):
         input tensor, so they align with the fold's labels. Each image's
         instance masks are merged into one binary (mask_size, mask_size) mask
         (all zero when nothing is detected).
+
+        conf: run predict down to this confidence (default self.conf), e.g.
+        for the decision rule's local gate. Boxes and scores then include
+        the weaker detections; the merged masks still use only detections
+        above self.conf, so the detector baseline is unchanged. NMS only lets
+        a box suppress lower-scoring ones, so the boxes at self.conf are
+        the same either way.
         """
         size = mask_size or self.imgsz
         # Ultralytics predict sets torch's CPU thread count to 1 on first use;
@@ -170,7 +184,7 @@ class FrozenYOLOFeatures(nn.Module):
             results = self.yolo.predict(
                 image_paths,
                 imgsz=self.imgsz,
-                conf=self.conf,
+                conf=self.conf if conf is None else conf,
                 retina_masks=True,
                 verbose=False,
             )
@@ -187,8 +201,12 @@ class FrozenYOLOFeatures(nn.Module):
             order = conf.argsort(descending=True)
             boxes.append(r.boxes.xyxyn.cpu()[order])  # normalised xyxy
             scores.append(conf[order])
-            masks.append(merged_mask(r, size))
+            masks.append(merged_mask(r, size, min_conf=self.conf))
         return Detections(boxes=boxes, scores=scores, masks=masks)
+
+    def strong(self, dets: Detections) -> list[torch.Tensor]:
+        """Per-image boxes above self.conf: what the head is trained with."""
+        return [b[s > self.conf] for b, s in zip(dets.boxes, dets.scores)]
 
     @torch.no_grad()
     def detect_boxes(self, image_paths: list[str | np.ndarray]) -> list[torch.Tensor]:
