@@ -4,6 +4,9 @@ The research-based rebuild of Natarajan et al. (2026) on BTXRD. Equations are in
 [requirements.md](requirements.md).
 
 ## Run on Kaggle
+Upload [kokorantumi_kaggle.ipynb](../../notebooks/kokorantumi_kaggle.ipynb), add
+BTXRD as input and follow its first cell. The same steps by hand:
+
 Turn on a GPU and internet (needed once for `yolov8s.pt`).
 
 ```bash
