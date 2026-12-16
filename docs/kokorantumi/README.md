@@ -49,6 +49,22 @@ variant with `full` on the same folds.
 search is expensive even with 8-epoch trials; start with `--population 6
 --iterations 5`, then train with `--config best_params.json`.
 
+## 2-D or row-then-column filter
+The paper gives the 1-D equations only. `full` fits one 2-D surface per window;
+`separable_filter` filters rows, then columns. Window and order are tuned the
+same way for both.
+
+```bash
+!python -m kokorantumi.cli train --data /kaggle/working/data --out /kaggle/working/runs --fold 0
+!python -m kokorantumi.cli train --data /kaggle/working/data --out /kaggle/working/runs --fold 0 --variant separable_filter
+!python -m kokorantumi.cli compare --out /kaggle/working/runs --variant separable_filter
+```
+
+`compare` prints both runs side by side and the per-image Dice difference. The
+interval covers which images were tested, not run-to-run training noise, so
+check a small difference on more folds or another `--set seed=`. `no_osgdf`
+shows whether filtering helps at all.
+
 ## Departures from the paper
 - Pretrained YOLOv8s (COCO); `btxrd_eastwood` uses no pretrained weights.
 - 100 detector warm-up epochs before the 50 joint epochs.

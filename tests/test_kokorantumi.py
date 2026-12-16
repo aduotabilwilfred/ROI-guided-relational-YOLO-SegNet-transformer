@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import torch
 
-from kokorantumi import cli, engine, fheo, metrics, verify
+from kokorantumi import cli, engine, fheo, metrics, osgdf, verify
 from kokorantumi.cli import ABLATIONS
 from kokorantumi.config import Config
 from kokorantumi.data import load_split, prepare
@@ -185,3 +185,39 @@ def test_a_diverged_trial_does_not_stop_the_search(tmp_path, monkeypatch):
     )
     cli.tune(args, Config())
     assert (tmp_path / "best_params.json").exists()
+
+
+def test_both_filter_forms_are_calibrated_with_their_own_kernel():
+    rng = np.random.default_rng(0)
+    ramp = np.tile(np.linspace(0.2, 0.8, 128), (128, 1))
+    ramp[40:90, 40:90] += 0.15
+    images = [np.clip(ramp + rng.normal(0, 0.03, ramp.shape), 0, 1)]
+    assert ABLATIONS["separable_filter"] == {"sg_mode": "separable"}
+    for mode in ("2d", "separable"):
+        chosen = osgdf.calibrate(images, iterations=3, mode=mode)
+        assert chosen["mode"] == mode
+    assert osgdf.score(images, 9, 2, "2d") != osgdf.score(images, 9, 2, "separable")
+
+
+def test_compare_pairs_the_same_test_images(tmp_path):
+    for name, dice in (("full", 0.5), ("separable_filter", 0.7)):
+        folder = tmp_path / name / "fold_0"
+        folder.mkdir(parents=True)
+        rows = [
+            {
+                "has_tumour": t,
+                "probability": float(t),
+                "dice": dice * t,
+                "jaccard": dice * t,
+                "hd95": float("nan"),
+                "inter": 1,
+                "total": 2,
+                "predicted_pixels": 1,
+            }
+            for t in (True, False, True)
+        ]
+        (folder / "predictions.json").write_text(json.dumps(rows))
+        (folder / "filter.json").write_text("null")
+    result = engine.compare(tmp_path, "separable_filter", 5)
+    assert result["folds"] == [0]
+    assert result["dice_difference"]["mean"] == pytest.approx(0.2)

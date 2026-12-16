@@ -88,11 +88,14 @@ def filter_table(data_dir: Path, cfg: Config, fold: int = 0, sample: int = 40) -
     step = max(1, len(records) // sample)
     images = [load_example(r, cfg.image_size)[0] for r in records[::step][:sample]]
     table = {
-        f"window{w}_order{p}": osgdf.score(images, w, p)
+        f"window{w}_order{p}": osgdf.score(images, w, p, cfg.sg_mode)
         for w in osgdf.WINDOWS
         for p in osgdf.ORDERS
     }
-    return {"grid_db_and_edges": table, "chosen": osgdf.calibrate(images)}
+    return {
+        "grid_db_and_edges": table,
+        "chosen": osgdf.calibrate(images, mode=cfg.sg_mode),
+    }
 
 
 def source_confound(data_dir: Path, cfg: Config, epochs: int = 300) -> dict:

@@ -155,7 +155,7 @@ def calibrate_filter(records, cfg: Config, sample: int = 40):
         return None
     step = max(1, len(records) // sample)
     images = [load_example(r, cfg.image_size)[0] for r in records[::step][:sample]]
-    return osgdf.calibrate(images, seed=cfg.seed)
+    return osgdf.calibrate(images, seed=cfg.seed, mode=cfg.sg_mode)
 
 
 @torch.no_grad()
@@ -230,7 +230,8 @@ def train_fold(
         changed = {
             k
             for k, v in cfg.to_dict().items()
-            if state["config"].get(k) != v and k not in ("workers", "pretrained")
+            if state["config"].get(k, getattr(Config(), k)) != v
+            and k not in ("workers", "pretrained")
         }
         if changed:
             raise SystemExit(f"{last_path} used different settings: {sorted(changed)}")
@@ -348,3 +349,49 @@ def pooled(out_dir: Path, folds: int) -> dict:
         values = [m[key] for m in per_fold]
         summary[key] = {"mean": float(np.mean(values)), "sd": float(np.std(values))}
     return summary
+
+
+def compare(out_dir: Path, variant: str, folds: int, base: str = "full") -> dict:
+    """`variant` against `base` on the test images of every fold both finished."""
+    done = [
+        fold
+        for fold in range(folds)
+        if all(
+            (out_dir / name / f"fold_{fold}" / "predictions.json").exists()
+            for name in (base, variant)
+        )
+    ]
+    if not done:
+        raise SystemExit(f"no fold finished by both {base} and {variant}")
+    rows, filters = {}, {}
+    for name in (base, variant):
+        folders = [out_dir / name / f"fold_{fold}" for fold in done]
+        rows[name] = [
+            row
+            for folder in folders
+            for row in json.loads((folder / "predictions.json").read_text())
+        ]
+        filters[name] = [
+            json.loads((folder / "filter.json").read_text()) for folder in folders
+        ]
+    first, second = rows[base], rows[variant]
+    if [r["has_tumour"] for r in first] != [r["has_tumour"] for r in second]:
+        raise SystemExit("the two runs were tested on different images")
+    difference = [
+        b["dice"] - a["dice"] for a, b in zip(first, second) if a["has_tumour"]
+    ]
+    summary = {name: metrics.summarise(rows[name]) for name in (base, variant)}
+    keys = ("dice_per_image", "jaccard_per_image", "dice_pooled", "accuracy", "auc")
+    return {
+        "folds": done,
+        "metrics": {
+            key: {base: summary[base][key], variant: summary[variant][key]}
+            for key in keys
+        },
+        "dice_difference": {
+            "meaning": f"{variant} minus {base}, same tumour images",
+            "mean": float(np.mean(difference)),
+            "ci95": metrics.bootstrap(difference, np.mean),
+        },
+        "filters": filters,
+    }

@@ -173,7 +173,9 @@ class Radiographs(Dataset):
         record = self.records[index]
         image, polygons = load_example(record, self.cfg.image_size)
         if self.sg is not None:
-            image = apply_sg_filter(image, self.sg["window"], self.sg["order"])
+            image = apply_sg_filter(
+                image, self.sg["window"], self.sg["order"], self.sg["mode"]
+            )
             image = image.astype(np.float32)
         if self.train:
             rng = np.random.default_rng(int(torch.randint(2**31, (1,))))

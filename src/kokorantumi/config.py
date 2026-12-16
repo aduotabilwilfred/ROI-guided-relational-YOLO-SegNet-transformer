@@ -12,6 +12,7 @@ class Config:
     n_folds: int = 5  # [P]
     seed: int = 42
     use_osgdf: bool = True
+    sg_mode: str = "2d"  # "2d" surface fit, or "separable": rows then columns
 
     # model
     embed_dim: int = 128  # [R] lower end of the paper's 128-512 search

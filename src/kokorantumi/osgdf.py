@@ -22,11 +22,11 @@ ORDERS = (2, 3, 4)
 MIN_EDGE_PRESERVATION = 0.90
 
 
-def score(images, window: int, order: int) -> tuple[float, float]:
+def score(images, window: int, order: int, mode: str = "2d") -> tuple[float, float]:
     """Mean (noise reduction in dB, edge preservation) over the images."""
     gains, edges = [], []
     for image in images:
-        out = apply_sg_filter(image, window, order)
+        out = apply_sg_filter(image, window, order, mode)
         before = estimate_noise_sigma(image)
         after = estimate_noise_sigma(out)
         gains.append(20 * math.log10((before + 1e-6) / (after + 1e-6)))
@@ -39,10 +39,12 @@ def fitness(gain: float, edges: float, floor: float = MIN_EDGE_PRESERVATION) -> 
     return gain if edges >= floor else -1000.0 * (floor - edges)
 
 
-def calibrate(images, agents: int = 10, iterations: int = 20, seed: int = 42) -> dict:
+def calibrate(
+    images, agents: int = 10, iterations: int = 20, seed: int = 42, mode: str = "2d"
+) -> dict:
     """Pick (window, order) with the Tunicate Swarm Algorithm and check it
     against the exhaustive grid, which is cheap: only 18 combinations."""
-    table = {(w, p): score(images, w, p) for w in WINDOWS for p in ORDERS}
+    table = {(w, p): score(images, w, p, mode) for w in WINDOWS for p in ORDERS}
 
     def snap(position):
         window = min(WINDOWS, key=lambda w: abs(w - position[0]))
@@ -61,6 +63,7 @@ def calibrate(images, agents: int = 10, iterations: int = 20, seed: int = 42) ->
     window, order = snap(position)
     best_grid = max(table, key=lambda key: fitness(*table[key]))
     return {
+        "mode": mode,
         "window": window,
         "order": order,
         "fitness": value,

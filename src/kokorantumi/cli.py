@@ -16,6 +16,7 @@ from .data import prepare
 ABLATIONS = {
     "full": {},
     "no_osgdf": {"use_osgdf": False},
+    "separable_filter": {"sg_mode": "separable"},
     "no_biformer": {"use_biformer": False},
     "no_rtrb": {"use_rtrb": False},
     "self_only": {"attention": "sa"},
@@ -113,6 +114,7 @@ def main() -> None:
             "train",
             "test",
             "pool",
+            "compare",
             "tune",
             "budget",
             "paper-numbers",
@@ -164,6 +166,9 @@ def main() -> None:
             print(json.dumps(result, indent=2))
     elif args.command == "pool":
         print(json.dumps(engine.pooled(run_dir, cfg.n_folds), indent=2))
+    elif args.command == "compare":
+        result = engine.compare(args.out, args.variant, cfg.n_folds)
+        print(json.dumps(result, indent=2))
     elif args.command == "budget":
         print(json.dumps(verify.budget(cfg), indent=2))
     elif args.command == "paper-numbers":
