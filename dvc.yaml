@@ -1,8 +1,8 @@
 stages:
   prepare_raw:
-    cmd: python src/data/prepare_btxrd.py --data-dir data/raw/actual_dataset --output-dir data/raw/BTXRD_yolo
+    cmd: python src/data/prepare_btxrd.py --data-dir data/raw/BTXRD --output-dir data/raw/BTXRD_yolo
     deps:
-      - data/raw/actual_dataset
+      - data/raw/BTXRD
       - src/data/prepare_btxrd.py
     outs:
       - data/raw/BTXRD_yolo
