@@ -62,9 +62,13 @@ def tune(args, cfg: Config) -> None:
                 }
             )
             folder = args.out / "trials" / str(len(seen))
-            seen[key] = engine.train_fold(
-                args.data, folder, 0, trial, args.device, test=False
-            )["val_dice"]
+            try:
+                seen[key] = engine.train_fold(
+                    args.data, folder, 0, trial, args.device, test=False
+                )["val_dice"]
+            except engine.Diverged as error:  # a bad setting, not a failed search
+                print(f"trial scored 0: {error}")
+                seen[key] = 0.0
             for checkpoint in folder.glob("*.pt"):
                 checkpoint.unlink()
             with (args.out / "trials.jsonl").open("a") as handle:

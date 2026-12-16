@@ -113,6 +113,10 @@ class Losses:
         return total, parts
 
 
+class Diverged(SystemExit):
+    """Training produced a non-finite loss."""
+
+
 def optimiser_for(model, cfg: Config, epochs: int, steps: int):
     decay, plain = [], []
     for parameter in model.parameters():
@@ -261,7 +265,7 @@ def train_fold(
                 with torch.autocast("cuda", enabled=use_amp):
                     total, parts = losses(model, batch, device, stage == "joint")
                 if not torch.isfinite(total):
-                    raise SystemExit(f"loss became {float(total)} at {stage} {epoch}")
+                    raise Diverged(f"loss became {float(total)} at {stage} {epoch}")
                 scaler.scale(total).backward()
                 scaler.unscale_(optimiser)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)

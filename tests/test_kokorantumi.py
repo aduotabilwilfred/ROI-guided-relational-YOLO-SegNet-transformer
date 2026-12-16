@@ -3,13 +3,14 @@
 import csv
 import json
 import random
+from types import SimpleNamespace
 
 import cv2
 import numpy as np
 import pytest
 import torch
 
-from kokorantumi import engine, fheo, metrics, verify
+from kokorantumi import cli, engine, fheo, metrics, verify
 from kokorantumi.cli import ABLATIONS
 from kokorantumi.config import Config
 from kokorantumi.data import load_split, prepare
@@ -166,3 +167,21 @@ def test_fheo_beats_random_search():
     result = verify.fheo_against_random(seeds=5)
     assert result["fheo_mean"] > result["random_mean"]
     assert set(fheo.decode(np.ones(4))) == {"lr", "batch_size", "dropout", "embed_dim"}
+
+
+def test_a_diverged_trial_does_not_stop_the_search(tmp_path, monkeypatch):
+    def diverge(*args, **kwargs):
+        raise engine.Diverged("loss became nan")
+
+    monkeypatch.setattr(engine, "train_fold", diverge)
+    args = SimpleNamespace(
+        data=tmp_path,
+        out=tmp_path,
+        device="cpu",
+        population=2,
+        iterations=1,
+        proxy_epochs=1,
+        final_epochs=2,
+    )
+    cli.tune(args, Config())
+    assert (tmp_path / "best_params.json").exists()
