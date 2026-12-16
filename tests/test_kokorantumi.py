@@ -1,0 +1,168 @@
+"""Run with: PYTHONPATH=src python -m pytest tests -q   (CPU, no downloads)."""
+
+import csv
+import json
+import random
+
+import cv2
+import numpy as np
+import pytest
+import torch
+
+from kokorantumi import engine, fheo, metrics, verify
+from kokorantumi.cli import ABLATIONS
+from kokorantumi.config import Config
+from kokorantumi.data import load_split, prepare
+from kokorantumi.model import Kokorantumi
+
+SMALL = {
+    "image_size": 256,
+    "batch_size": 4,
+    "det_epochs": 1,
+    "epochs": 1,
+    "warmup_epochs": 0,
+    "workers": 0,
+    "pretrained": "",
+    "conf": 0.001,
+}
+
+
+def make_btxrd(root, count=30):
+    """A tiny stand-in for the Kaggle layout: images/, Annotations/, dataset.csv."""
+    rng = np.random.default_rng(0)
+    (root / "images").mkdir(parents=True)
+    (root / "Annotations").mkdir()
+    rows = []
+    for i in range(count):
+        blocks = rng.integers(20, 160, (8, 8)).astype(np.float32)
+        image = cv2.resize(blocks, (320, 240), interpolation=cv2.INTER_CUBIC)
+        tumour = i % 2
+        if tumour:
+            angle = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+            radius = rng.uniform(20, 45, 12)
+            points = np.c_[160 + radius * np.cos(angle), 120 + radius * np.sin(angle)]
+            cv2.fillPoly(image, [points.astype(np.int32)], 230)
+            shapes = [
+                {"shape_type": "polygon", "points": points.tolist()},
+                {"shape_type": "rectangle", "points": [[0, 0], [9, 9]]},
+            ]
+            (root / "Annotations" / f"IMG{i:03d}.json").write_text(
+                json.dumps({"imageHeight": 240, "imageWidth": 320, "shapes": shapes})
+            )
+        cv2.imwrite(str(root / "images" / f"IMG{i:03d}.png"), np.clip(image, 0, 255))
+        rows.append({"image_id": f"IMG{i:03d}.png", "tumor": tumour, "center": 1})
+    with (root / "dataset.csv").open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+@pytest.fixture(scope="module")
+def data(tmp_path_factory):
+    root = tmp_path_factory.mktemp("btxrd")
+    make_btxrd(root / "raw")
+    (root / "out").mkdir()
+    prepare(root / "raw", root / "out", Config(**SMALL))
+    return root / "out"
+
+
+def test_folds_cover_everything_once(data):
+    cfg = Config(**SMALL)
+    seen = []
+    for fold in range(cfg.n_folds):
+        split = load_split(data, fold, cfg)
+        names = {k: {r["image_path"] for r in v} for k, v in split.items()}
+        assert not names["train"] & names["test"]
+        assert not names["val"] & names["test"]
+        seen += names["test"]
+    assert len(seen) == len(set(seen)) == 30
+
+
+def test_tumour_without_polygon_stops(tmp_path):
+    make_btxrd(tmp_path / "raw", 10)
+    path = tmp_path / "raw/Annotations/IMG001.json"
+    record = json.loads(path.read_text())
+    record["shapes"] = record["shapes"][1:]  # rectangle only
+    path.write_text(json.dumps(record))
+    with pytest.raises(SystemExit, match="no polygon"):
+        prepare(tmp_path / "raw", tmp_path / "out", Config(**SMALL))
+
+
+def test_parameter_budget():
+    result = verify.budget(Config(pretrained=""))
+    assert abs(result["parameter_error_percent"]) < 3
+    assert abs(result["gflops_error_percent"]) < 5
+
+
+@pytest.mark.parametrize("variant", sorted(ABLATIONS))
+def test_every_variant_learns_from_a_batch(variant):
+    random.seed(0)
+    torch.manual_seed(0)
+    cfg = Config(**{**SMALL, **ABLATIONS[variant]})
+    model = Kokorantumi(cfg).train()
+    batch = {
+        "image": torch.rand(2, 3, 256, 256),
+        "mask": torch.zeros(2, 1, 256, 256),
+        "boxes": [torch.tensor([[60.0, 60.0, 150.0, 170.0]]), torch.zeros(0, 4)],
+    }
+    batch["mask"][0, 0, 60:170, 60:150] = 1
+    total, parts = engine.Losses(model)(model, batch, "cpu", joint=True)
+    total.backward()
+    assert torch.isfinite(total) and parts["segmentation"] > 0
+    assert model.decoder.predict.weight.grad.abs().sum() > 0
+    assert model.detector.model[0].conv.weight.grad.abs().sum() > 0
+
+
+def test_mask_depends_on_image_content():
+    model = Kokorantumi(Config(**SMALL)).eval()
+    boxes = [torch.tensor([[60.0, 60.0, 150.0, 170.0]])] * 1
+    a = model.predict(torch.zeros(1, 3, 256, 256), boxes)[0]["mask"]
+    b = model.predict(torch.rand(1, 3, 256, 256), boxes)[0]["mask"]
+    assert not torch.allclose(a, b)
+    assert a[:40, :].abs().sum() == 0  # nothing outside the region of interest
+
+
+def test_train_resume_test_and_pool(data, tmp_path):
+    cfg = Config(**SMALL)
+    run = tmp_path / "full"
+    first = engine.train_fold(data, run / "fold_0", 0, cfg, "cpu")
+    again = engine.train_fold(data, run / "fold_0", 0, cfg, "cpu")  # already done
+    assert first["test"]["accuracy"] == again["test"]["accuracy"]
+    assert "test_with_true_boxes" in first
+    assert engine.pooled(run, 5)["folds_done"] == 1
+    with pytest.raises(SystemExit, match="different settings"):
+        engine.train_fold(
+            data, run / "fold_0", 0, Config(**{**SMALL, "lr": 1e-3}), "cpu"
+        )
+
+
+def test_checks_run_on_data(data):
+    cfg = Config(**SMALL)
+    assert verify.source_confound(data, cfg)["border_only_balanced_accuracy"] >= 0
+    assert "window" in verify.filter_table(data, cfg, sample=4)["chosen"]
+
+
+def test_metrics_against_hand_values():
+    result = metrics.confusion_metrics(381, 416, 5, 7)
+    assert round(result["precision"], 4) == 0.9870
+    assert round(result["specificity"], 4) == 0.9881
+    assert metrics.auc([0, 0, 1, 1], [0.1, 0.4, 0.35, 0.8]) == 0.75
+    square = np.zeros((20, 20))
+    square[5:15, 5:15] = 1
+    shifted = np.roll(square, 5, axis=1)
+    assert metrics.overlap(shifted, square)["dice"] == 0.5
+    assert metrics.hd95(square, square) == 0
+    perfect = [
+        {
+            "boxes": np.array([[0, 0, 9, 9.0]]),
+            "scores": np.array([0.9]),
+            "truth": np.array([[0, 0, 9, 9.0]]),
+        }
+    ]
+    assert metrics.average_precision(perfect, 0.5) == 1.0
+
+
+def test_fheo_beats_random_search():
+    result = verify.fheo_against_random(seeds=5)
+    assert result["fheo_mean"] > result["random_mean"]
+    assert set(fheo.decode(np.ones(4))) == {"lr", "batch_size", "dropout", "embed_dim"}

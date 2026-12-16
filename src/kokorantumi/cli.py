@@ -1,0 +1,176 @@
+"""Command line:  PYTHONPATH=src python -m kokorantumi.cli <command> ..."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import torch
+
+from . import engine, fheo, verify
+from .config import Config
+from .data import prepare
+
+# Gap 2 and 3 experiments: each changes one thing from the full model.
+ABLATIONS = {
+    "full": {},
+    "no_osgdf": {"use_osgdf": False},
+    "no_biformer": {"use_biformer": False},
+    "no_rtrb": {"use_rtrb": False},
+    "self_only": {"attention": "sa"},
+    "cross_only": {"attention": "ca"},
+    "multiply_residual": {"residual": "mul"},
+    "context_1.5": {"context_scale": 1.5},
+    "context_3.0": {"context_scale": 3.0},
+    "ring": {"ring": True},
+    "three_rois": {"max_rois": 3},
+}
+
+
+def build_config(args) -> Config:
+    values = dict(ABLATIONS[args.variant])
+    if args.config:
+        values = {**json.loads(Path(args.config).read_text()), **values}
+    for item in args.set:
+        key, _, raw = item.partition("=")
+        default = getattr(Config(), key, None)
+        if default is None:
+            raise SystemExit(f"unknown setting {key!r}")
+        if isinstance(default, bool):
+            values[key] = raw.lower() in ("1", "true", "yes")
+        else:
+            values[key] = type(default)(raw)
+    return Config.from_dict(values)
+
+
+def tune(args, cfg: Config) -> None:
+    """Proxy search on fold 0 (validation only), then the best quarter again
+    with longer training (successive halving)."""
+    seen: dict[str, float] = {}
+
+    def run(params: dict, epochs: int) -> float:
+        key = json.dumps({**params, "epochs": epochs}, sort_keys=True)
+        if key not in seen:
+            trial = Config.from_dict(
+                {
+                    **cfg.to_dict(),
+                    **params,
+                    "epochs": epochs,
+                    "det_epochs": 0,
+                    "warmup_epochs": 1,
+                }
+            )
+            folder = args.out / "trials" / str(len(seen))
+            seen[key] = engine.train_fold(
+                args.data, folder, 0, trial, args.device, test=False
+            )["val_dice"]
+            for checkpoint in folder.glob("*.pt"):
+                checkpoint.unlink()
+            with (args.out / "trials.jsonl").open("a") as handle:
+                handle.write(
+                    json.dumps(
+                        {"params": params, "epochs": epochs, "val_dice": seen[key]}
+                    )
+                    + "\n"
+                )
+        return seen[key]
+
+    args.out.mkdir(parents=True, exist_ok=True)
+    finished = args.out / "trials.jsonl"
+    if finished.exists():  # the search is seeded, so finished trials replay
+        for line in finished.read_text().splitlines():
+            trial = json.loads(line)
+            key = {**trial["params"], "epochs": trial["epochs"]}
+            seen[json.dumps(key, sort_keys=True)] = trial["val_dice"]
+    fheo.optimise(
+        lambda x: run(fheo.decode(x), args.proxy_epochs),
+        4,
+        args.population,
+        args.iterations,
+        cfg.seed,
+        log=lambda t, best: print(f"iteration {t}: best val dice {best:.4f}"),
+    )
+    ranked = sorted(seen, key=seen.get, reverse=True)
+    finalists = [json.loads(k) for k in ranked[: max(1, args.population // 4)]]
+    for params in finalists:
+        params.pop("epochs")
+    winner = max(finalists, key=lambda p: run(p, args.final_epochs))
+    (args.out / "best_params.json").write_text(json.dumps(winner, indent=2))
+    print(json.dumps(winner, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(prog="kokorantumi")
+    parser.add_argument(
+        "command",
+        choices=[
+            "prepare",
+            "train",
+            "test",
+            "pool",
+            "tune",
+            "budget",
+            "paper-numbers",
+            "check-fheo",
+            "check-filter",
+            "check-confound",
+        ],
+    )
+    parser.add_argument("--raw", type=Path, help="BTXRD folder (prepare)")
+    parser.add_argument("--data", type=Path, default=Path("outputs/kokorantumi/data"))
+    parser.add_argument("--out", type=Path, default=Path("outputs/kokorantumi/runs"))
+    parser.add_argument("--fold", default="0", help="0-4 or all")
+    parser.add_argument("--variant", default="full", choices=sorted(ABLATIONS))
+    parser.add_argument("--config", help="JSON file of settings, e.g. best_params.json")
+    parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    parser.add_argument(
+        "--device", default="cuda" if torch.cuda.is_available() else "cpu"
+    )
+    parser.add_argument("--population", type=int, default=20)
+    parser.add_argument("--iterations", type=int, default=50)
+    parser.add_argument("--proxy-epochs", type=int, default=8)
+    parser.add_argument("--final-epochs", type=int, default=20)
+    args = parser.parse_args()
+    cfg = build_config(args)
+
+    if args.command == "prepare":
+        if args.raw is None:
+            raise SystemExit("prepare needs --raw /path/to/BTXRD")
+        args.data.mkdir(parents=True, exist_ok=True)
+        prepare(args.raw, args.data, cfg)
+        return
+    if args.command == "tune":
+        tune(args, cfg)
+        return
+
+    run_dir = args.out / args.variant
+    folds = range(cfg.n_folds) if args.fold == "all" else [int(args.fold)]
+    if args.command == "train":
+        for fold in folds:
+            result = engine.train_fold(
+                args.data, run_dir / f"fold_{fold}", fold, cfg, args.device
+            )
+            print(json.dumps(result, indent=2))
+    elif args.command == "test":
+        for fold in folds:
+            result = engine.test_fold(
+                args.data, run_dir / f"fold_{fold}", fold, args.device
+            )
+            print(json.dumps(result, indent=2))
+    elif args.command == "pool":
+        print(json.dumps(engine.pooled(run_dir, cfg.n_folds), indent=2))
+    elif args.command == "budget":
+        print(json.dumps(verify.budget(cfg), indent=2))
+    elif args.command == "paper-numbers":
+        print(json.dumps(verify.paper_numbers(), indent=2))
+    elif args.command == "check-fheo":
+        print(json.dumps(verify.fheo_against_random(), indent=2))
+    elif args.command == "check-filter":
+        print(json.dumps(verify.filter_table(args.data, cfg), indent=2))
+    elif args.command == "check-confound":
+        print(json.dumps(verify.source_confound(args.data, cfg), indent=2))
+
+
+if __name__ == "__main__":
+    main()

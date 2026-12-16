@@ -1,0 +1,67 @@
+# Kokorantumi
+
+The research-based rebuild of Natarajan et al. (2026) on BTXRD. Equations are in
+[requirements.md](requirements.md).
+
+## Run on Kaggle
+Turn on a GPU and internet (needed once for `yolov8s.pt`).
+
+```bash
+!git clone -b kokorantumi https://github.com/aduotabilwilfred/roi-guided-relational-yolo-segnet-transformer repo
+%cd repo
+!pip install -q ultralytics
+%env PYTHONPATH=src
+RAW=/kaggle/input/btxrdxraybox/BTXRD   # check this path in your notebook
+
+!python -m kokorantumi.cli prepare --raw $RAW --data /kaggle/working/data
+# look at /kaggle/working/data/overlays before training
+
+# short trial first: proves it runs and shows the time per epoch
+!python -m kokorantumi.cli train --data /kaggle/working/data --out /kaggle/working/trial \
+    --set det_epochs=1 --set epochs=1
+
+!python -m kokorantumi.cli train --data /kaggle/working/data --out /kaggle/working/runs --fold 0
+```
+
+A session that ends early continues where it stopped when you run the same
+command again, provided `/kaggle/working/runs` is still there (turn on
+persistence, or save the output and copy it back). Use `--fold all` for the five
+folds, then `pool --out /kaggle/working/runs/full`.
+
+Each fold writes `metrics.json` (test results with detector boxes and with true
+boxes), `predictions.json`, `filter.json`, `log.jsonl`, `best.pt`, `last.pt`.
+
+## Gaps, fixes and how to verify them
+
+| Gap | Fix | Verification |
+|---|---|---|
+| 1. Cited data has no masks; two-source classes | BTXRD polygon masks; near-duplicates share a fold | `prepare` overlays; `check-confound` |
+| 2. Contradictory architecture | One defined design (`model.py`) | `--variant no_biformer`, `no_rtrb`, `self_only`, `cross_only`, `multiply_residual` |
+| 3. Undefined region of interest | 1.1x tumour box, 2.0x context, true or predicted boxes in training | `test_with_true_boxes` in metrics.json; `--variant context_1.5`, `context_3.0`, `ring`, `three_rois` |
+| 4. Size cannot be checked | Counted in code | `budget`; `test_parameter_budget` |
+| 5. Broken optimisers | Edge-limited filter fitness; FHEO moves from the original papers | `check-filter`, `check-fheo`, `--variant no_osgdf`, `tune` |
+| 6. Contradictory numbers | Tumour is positive; one metrics module | `paper-numbers`; `test_metrics_against_hand_values` |
+
+Every command is `python -m kokorantumi.cli <command> --data <dir>`. Compare a
+variant with `full` on the same folds.
+
+`tune` runs FHEO on fold 0 using validation Dice only. The paper's 20 x 50
+search is expensive even with 8-epoch trials; start with `--population 6
+--iterations 5`, then train with `--config best_params.json`.
+
+## Departures from the paper
+- Pretrained YOLOv8s (COCO); `btxrd_eastwood` uses no pretrained weights.
+- 100 detector warm-up epochs before the 50 joint epochs.
+- Filter order and window are chosen per fold, from 40 training images.
+- FHEO switching rule and number of fire hawks are our own.
+
+## Not done
+- No training on real data yet, and nothing has run on a GPU.
+- Baselines (U-Net, SegFormer-B0, YOLOv8s-seg) on the same folds.
+- The Roboflow box-label run, and training on it then testing on BTXRD.
+- SegNet-unpooling decoder ablation and a TPE comparison for FHEO.
+- Latency and peak memory measurements.
+- Patient-level splits: BTXRD gives no patient ID.
+
+## Tests
+`PYTHONPATH=src python -m pytest tests -q`
