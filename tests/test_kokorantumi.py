@@ -283,6 +283,7 @@ def test_where_it_fails_groups_by_size_and_centre(data, tmp_path):
     }
     shares = [v["share_of_image"][0] for v in result["tumour_size"].values()]
     assert shares == sorted(shares)
+    assert all("dice_with_true_boxes" in v for v in result["tumour_size"].values())
     assert sum(v["images"] for v in result["tumour_size"].values()) == sum(
         v["images"] for v in result["centre"].values()
     )

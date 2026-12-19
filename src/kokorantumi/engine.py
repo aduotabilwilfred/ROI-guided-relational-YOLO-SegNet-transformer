@@ -341,6 +341,7 @@ def test_fold(
     }
     result["settings"] = overrides or {}
     (out_dir / f"predictions{tag}.json").write_text(json.dumps(rows))
+    (out_dir / f"predictions_true_boxes{tag}.json").write_text(json.dumps(oracle_rows))
     (out_dir / f"metrics{tag}.json").write_text(json.dumps(result, indent=2))
     return result
 

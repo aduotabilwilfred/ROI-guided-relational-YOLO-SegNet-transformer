@@ -162,6 +162,12 @@ def _polygon_share(label_file: Path) -> float:
 def where_it_fails(data_dir: Path, run_dir: Path, fold: int, tag: str = "") -> dict:
     """Misses and Dice by tumour size and by hospital, on the test images."""
     rows = json.loads((run_dir / f"predictions{tag}.json").read_text())
+    oracle_path = run_dir / f"predictions_true_boxes{tag}.json"
+    oracle = (
+        {r["name"]: r["dice"] for r in json.loads(oracle_path.read_text())}
+        if oracle_path.exists()
+        else {}
+    )
     manifest = {
         Path(r["image_path"]).name: r
         for r in json.loads((data_dir / "manifest.json").read_text())
@@ -174,7 +180,13 @@ def where_it_fails(data_dir: Path, run_dir: Path, fold: int, tag: str = "") -> d
         )
 
     def summary(group):
+        extra = (
+            {"dice_with_true_boxes": float(np.mean([oracle[r["name"]] for r in group]))}
+            if oracle and all(r["has_tumour"] for r in group)
+            else {}
+        )
         return {
+            **extra,
             "images": len(group),
             "found_by_classifier": float(
                 np.mean([r["probability"] >= 0.5 for r in group])
