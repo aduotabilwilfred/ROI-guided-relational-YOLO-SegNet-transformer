@@ -115,6 +115,7 @@ def main() -> None:
             "test",
             "pool",
             "compare",
+            "choose-conf",
             "tune",
             "budget",
             "paper-numbers",
@@ -133,6 +134,7 @@ def main() -> None:
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
+    parser.add_argument("--tag", default="", help="compare the _tuned results")
     parser.add_argument("--population", type=int, default=20)
     parser.add_argument("--iterations", type=int, default=50)
     parser.add_argument("--proxy-epochs", type=int, default=8)
@@ -160,14 +162,31 @@ def main() -> None:
             print(json.dumps(result, indent=2))
     elif args.command == "test":
         for fold in folds:
+            changed = {
+                item.partition("=")[0]: getattr(cfg, item.partition("=")[0])
+                for item in args.set
+            }
             result = engine.test_fold(
+                args.data,
+                run_dir / f"fold_{fold}",
+                fold,
+                args.device,
+                changed,
+                tag="_" + "_".join(f"{k}{v}" for k, v in changed.items())
+                if changed
+                else "",
+            )
+            print(json.dumps(result, indent=2))
+    elif args.command == "choose-conf":
+        for fold in folds:
+            result = engine.choose_conf(
                 args.data, run_dir / f"fold_{fold}", fold, args.device
             )
             print(json.dumps(result, indent=2))
     elif args.command == "pool":
         print(json.dumps(engine.pooled(run_dir, cfg.n_folds), indent=2))
     elif args.command == "compare":
-        result = engine.compare(args.out, args.variant, cfg.n_folds)
+        result = engine.compare(args.out, args.variant, cfg.n_folds, tag=args.tag)
         print(json.dumps(result, indent=2))
     elif args.command == "budget":
         print(json.dumps(verify.budget(cfg), indent=2))

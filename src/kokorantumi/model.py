@@ -266,11 +266,14 @@ class Kokorantumi(nn.Module):
         to measure how much of the error the detector causes."""
         self.eval()
         features, raw, logits = self.encode(images)
-        found = self.detections(raw, self.cfg.conf, max(100, self.cfg.max_rois))
+        # Every box down to 0.001 is returned so mAP sees the whole ranking;
+        # only boxes at or above cfg.conf become regions for the mask decoder.
+        found = self.detections(raw, 0.001, max(100, self.cfg.max_rois))
         results = []
         for i, (boxes, scores) in enumerate(found):
+            confident = boxes[scores >= self.cfg.conf]
             rois = (
-                boxes[: self.cfg.max_rois]
+                confident[: self.cfg.max_rois]
                 if oracle_boxes is None
                 else oracle_boxes[i].to(images.device)
             )

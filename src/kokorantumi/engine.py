@@ -314,11 +314,21 @@ def train_fold(
     return result
 
 
-def test_fold(data_dir: Path, out_dir: Path, fold: int, device: str) -> dict:
+def test_fold(
+    data_dir: Path,
+    out_dir: Path,
+    fold: int,
+    device: str,
+    overrides: dict | None = None,
+    tag: str = "",
+) -> dict:
     """Evaluate best.pt on the test fold, with detector boxes and with true
-    boxes (the difference is the detector's share of the error)."""
+    boxes (the difference is the detector's share of the error).
+
+    `overrides` changes inference settings only (e.g. conf); `tag` keeps the
+    new files beside the originals."""
     state = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
-    cfg = Config.from_dict({**state["config"], "pretrained": ""})
+    cfg = Config.from_dict({**state["config"], **(overrides or {}), "pretrained": ""})
     model = Kokorantumi(cfg).to(device)
     model.load_state_dict(state["model"])
     records = load_split(data_dir, fold, cfg)["test"]
@@ -328,9 +338,54 @@ def test_fold(data_dir: Path, out_dir: Path, fold: int, device: str) -> dict:
         "test": report(rows, detections),
         "test_with_true_boxes": metrics.summarise(oracle_rows),
     }
-    (out_dir / "predictions.json").write_text(json.dumps(rows))
-    (out_dir / "metrics.json").write_text(json.dumps(result, indent=2))
+    result["settings"] = overrides or {}
+    (out_dir / f"predictions{tag}.json").write_text(json.dumps(rows))
+    (out_dir / f"metrics{tag}.json").write_text(json.dumps(result, indent=2))
     return result
+
+
+CONF_GRID = (0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.35, 0.5)
+
+
+def mask_score(rows) -> float:
+    """Dice on tumour images; a normal image scores 1 if left empty, else 0.
+    Lowering the detector's confidence only helps if it does not draw masks
+    on healthy bone, so both kinds of image count."""
+    total = sum(
+        r["dice"] if r["has_tumour"] else float(r["predicted_pixels"] == 0)
+        for r in rows
+    )
+    return total / len(rows)
+
+
+def choose_conf(
+    data_dir: Path, out_dir: Path, fold: int, device: str, grid=CONF_GRID
+) -> dict:
+    """Pick the detection confidence on the validation fold, then test once."""
+    state = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
+    base = Config.from_dict({**state["config"], "pretrained": ""})
+    model = Kokorantumi(base).to(device)
+    model.load_state_dict(state["model"])
+    records = load_split(data_dir, fold, base)["val"]
+    table = {}
+    for conf in grid:
+        cfg = Config.from_dict({**base.to_dict(), "conf": conf})
+        model.cfg = cfg
+        rows, _ = evaluate(model, records, cfg, state["sg"], device, with_hd95=False)
+        summary = metrics.summarise(rows)
+        table[str(conf)] = {
+            "score": mask_score(rows),
+            "dice_on_tumours": summary["dice_per_image"],
+            "false_mask_rate": summary["false_mask_rate"],
+        }
+    best = max(table, key=lambda key: table[key]["score"])
+    (out_dir / "conf_sweep.json").write_text(
+        json.dumps({"validation": table, "chosen": float(best)}, indent=2)
+    )
+    result = test_fold(
+        data_dir, out_dir, fold, device, {"conf": float(best)}, tag="_tuned"
+    )
+    return {"validation": table, "chosen": float(best), **result}
 
 
 def pooled(out_dir: Path, folds: int) -> dict:
@@ -351,13 +406,15 @@ def pooled(out_dir: Path, folds: int) -> dict:
     return summary
 
 
-def compare(out_dir: Path, variant: str, folds: int, base: str = "full") -> dict:
+def compare(
+    out_dir: Path, variant: str, folds: int, base: str = "full", tag: str = ""
+) -> dict:
     """`variant` against `base` on the test images of every fold both finished."""
     done = [
         fold
         for fold in range(folds)
         if all(
-            (out_dir / name / f"fold_{fold}" / "predictions.json").exists()
+            (out_dir / name / f"fold_{fold}" / f"predictions{tag}.json").exists()
             for name in (base, variant)
         )
     ]
@@ -369,7 +426,7 @@ def compare(out_dir: Path, variant: str, folds: int, base: str = "full") -> dict
         rows[name] = [
             row
             for folder in folders
-            for row in json.loads((folder / "predictions.json").read_text())
+            for row in json.loads((folder / f"predictions{tag}.json").read_text())
         ]
         filters[name] = [
             json.loads((folder / "filter.json").read_text()) for folder in folders

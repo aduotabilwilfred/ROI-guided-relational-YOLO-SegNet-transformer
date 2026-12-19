@@ -221,3 +221,19 @@ def test_compare_pairs_the_same_test_images(tmp_path):
     result = engine.compare(tmp_path, "separable_filter", 5)
     assert result["folds"] == [0]
     assert result["dice_difference"]["mean"] == pytest.approx(0.2)
+
+
+def test_confidence_is_chosen_on_validation_and_tested_once(tmp_path):
+    root = tmp_path / "raw"
+    make_btxrd(root, count=30)
+    data = tmp_path / "data"
+    cfg = Config.from_dict(SMALL)
+    prepare(root, data, cfg)
+    folder = tmp_path / "runs" / "full" / "fold_0"
+    engine.train_fold(data, folder, 0, cfg, "cpu", test=False)
+    result = engine.choose_conf(data, folder, 0, "cpu", grid=(0.001, 0.5))
+    assert result["chosen"] in (0.001, 0.5)
+    assert (folder / "conf_sweep.json").exists()
+    assert (folder / "metrics_tuned.json").exists()
+    assert not (folder / "metrics.json").exists()  # the original is untouched
+    assert result["settings"] == {"conf": result["chosen"]}
