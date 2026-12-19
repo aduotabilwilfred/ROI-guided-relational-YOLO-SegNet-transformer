@@ -237,3 +237,36 @@ def test_confidence_is_chosen_on_validation_and_tested_once(tmp_path):
     assert (folder / "metrics_tuned.json").exists()
     assert not (folder / "metrics.json").exists()  # the original is untouched
     assert result["settings"] == {"conf": result["chosen"]}
+
+
+def test_mosaic_keeps_boxes_on_their_tumours():
+    from kokorantumi.data import mosaic, targets
+
+    rng = np.random.default_rng(0)
+    size = 128
+    parts = []
+    for k in range(4):
+        image = np.zeros((size, size), np.float32)
+        image[40:80, 30:90] = 0.5 + 0.1 * k
+        square = np.array([[30, 40], [90, 40], [90, 80], [30, 80]], float)
+        parts.append((image, [square] if k % 2 == 0 else []))
+    for _ in range(20):
+        crop, polygons = mosaic(parts, rng)
+        assert crop.shape == (size, size)
+        _, boxes = targets(polygons, size)
+        for x1, y1, x2, y2 in boxes:
+            inside = crop[int(y1) + 1 : int(y2) - 1, int(x1) + 1 : int(x2) - 1]
+            assert inside.size == 0 or inside.mean() > 0.3  # box sits on bright slab
+
+
+def test_either_rule_only_adds_positives(data, tmp_path):
+    cfg = Config.from_dict({**SMALL, "decision": "either", "mosaic_prob": 0.5})
+    engine.train_fold(data, tmp_path / "run", 0, cfg, "cpu", test=False)
+    plain = engine.test_fold(
+        data, tmp_path / "run", 0, "cpu", {"decision": "classifier"}
+    )
+    either = engine.test_fold(
+        data, tmp_path / "run", 0, "cpu", {"decision": "either"}, "_e"
+    )
+    assert either["test"]["tp"] >= plain["test"]["tp"]
+    assert either["test"]["fp"] >= plain["test"]["fp"]

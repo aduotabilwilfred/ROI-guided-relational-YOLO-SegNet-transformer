@@ -36,12 +36,14 @@ class Config:
     gt_box_prob: float = 0.5  # [R] teacher forcing
     mask_weight: float = 1.0  # [R]
     cls_weight: float = 0.5  # [R]
+    mosaic_prob: float = 0.0  # detector stage only: 4 images in one, then a crop
     workers: int = 2
 
     # inference
     conf: float = 0.25  # [R]
     nms_iou: float = 0.7  # [R]
     max_rois: int = 1  # [R] top-1; raise to union several lesions
+    decision: str = "classifier"  # "either": tumour if classifier or a box says so
 
     def to_dict(self) -> dict:
         return asdict(self)

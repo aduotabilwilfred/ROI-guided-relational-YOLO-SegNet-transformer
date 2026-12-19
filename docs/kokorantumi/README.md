@@ -76,6 +76,13 @@ image with a mask counts as a miss, so a lower value is not free.
 `test --set conf=0.1` re-scores with one value. mAP now uses every box down to
 0.001; earlier results kept only boxes at 0.25 or above, which understated it.
 
+## Trying to improve the detector
+- `--variant detector_aug`: during the 100 detector epochs only, half of the training
+  images are 4-image mosaics, cropped and resized back. A tumour is kept only if
+  40% or more of its box survives. Joint training is unchanged.
+- `--set decision=either`: an image counts as tumour when the classifier or the
+  best box scores at least 0.5. It needs no retraining, so use `test`.
+
 ## Departures from the paper
 - Pretrained YOLOv8s (COCO); `btxrd_eastwood` uses no pretrained weights.
 - 100 detector warm-up epochs before the 50 joint epochs.

@@ -251,6 +251,7 @@ def train_fold(
     for number, (stage, epochs) in enumerate(stages):
         if state and number < state["stage"]:
             continue
+        train_loader.dataset.mosaic = cfg.mosaic_prob if stage == "detector" else 0.0
         optimiser, schedule = optimiser_for(model, cfg, epochs, len(train_loader))
         start = 0
         if state and number == state["stage"]:

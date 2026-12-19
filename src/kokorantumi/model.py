@@ -282,10 +282,13 @@ class Kokorantumi(nn.Module):
                 mask = self.paste(self.decoder(features, rois, index), rois)
             else:
                 mask = images.new_zeros(images.shape[-2:])
+            probability = float(logits[i].sigmoid())
+            if self.cfg.decision == "either" and len(scores):
+                probability = max(probability, float(scores.max()))
             results.append(
                 {
                     "mask": mask,
-                    "probability": float(logits[i].sigmoid()),
+                    "probability": probability,
                     "boxes": boxes,
                     "scores": scores,
                 }

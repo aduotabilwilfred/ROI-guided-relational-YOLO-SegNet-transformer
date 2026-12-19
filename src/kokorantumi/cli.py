@@ -17,6 +17,7 @@ ABLATIONS = {
     "full": {},
     "no_osgdf": {"use_osgdf": False},
     "separable_filter": {"sg_mode": "separable"},
+    "detector_aug": {"mosaic_prob": 0.5},
     "no_biformer": {"use_biformer": False},
     "no_rtrb": {"use_rtrb": False},
     "self_only": {"attention": "sa"},
