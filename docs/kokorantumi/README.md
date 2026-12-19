@@ -83,6 +83,16 @@ image with a mask counts as a miss, so a lower value is not free.
 - `--set decision=either`: an image counts as tumour when the classifier or the
   best box scores at least 0.5. It needs no retraining, so use `test`.
 
+## Reference model and larger images
+- `baseline`: plain YOLOv8s-seg (Ultralytics defaults, one class) trained on the same
+  folds and scored by the same code, so `compare --variant yolov8s_seg` is like for
+  like. `--imgsz 768` gives it a larger size (folder `yolov8s_seg_768`). It scores
+  the top box only, like ours; `--tag _all` scores every confident box.
+- `--variant size_640` / `size_768`: letterboxing keeps the shape and pads, so
+  nothing is stretched; a larger size shrinks the picture less (or enlarges it
+  by interpolation, if the original is smaller). The batch is cut to 12 / 8.
+  Scores are measured at each model's own size.
+
 ## Departures from the paper
 - Pretrained YOLOv8s (COCO); `btxrd_eastwood` uses no pretrained weights.
 - 100 detector warm-up epochs before the 50 joint epochs.

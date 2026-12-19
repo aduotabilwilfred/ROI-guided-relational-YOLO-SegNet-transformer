@@ -18,6 +18,9 @@ ABLATIONS = {
     "no_osgdf": {"use_osgdf": False},
     "separable_filter": {"sg_mode": "separable"},
     "detector_aug": {"mosaic_prob": 0.5},
+    # larger input; the batch is halved so the pixels per step stay similar
+    "size_640": {"image_size": 640, "batch_size": 12},
+    "size_768": {"image_size": 768, "batch_size": 8},
     "no_biformer": {"use_biformer": False},
     "no_rtrb": {"use_rtrb": False},
     "self_only": {"attention": "sa"},
@@ -30,8 +33,14 @@ ABLATIONS = {
 }
 
 
+def _variant_name(name: str) -> str:
+    if name in ABLATIONS or name.startswith("yolov8s_seg"):
+        return name
+    raise argparse.ArgumentTypeError(f"unknown variant {name!r}")
+
+
 def build_config(args) -> Config:
-    values = dict(ABLATIONS[args.variant])
+    values = dict(ABLATIONS.get(args.variant, {}))
     if args.config:
         values = {**json.loads(Path(args.config).read_text()), **values}
     for item in args.set:
@@ -124,18 +133,27 @@ def main() -> None:
             "check-filter",
             "check-confound",
             "check-misses",
+            "baseline",
         ],
     )
     parser.add_argument("--raw", type=Path, help="BTXRD folder (prepare)")
     parser.add_argument("--data", type=Path, default=Path("outputs/kokorantumi/data"))
     parser.add_argument("--out", type=Path, default=Path("outputs/kokorantumi/runs"))
     parser.add_argument("--fold", default="0", help="0-4 or all")
-    parser.add_argument("--variant", default="full", choices=sorted(ABLATIONS))
+    parser.add_argument("--variant", default="full", type=_variant_name)
     parser.add_argument("--config", help="JSON file of settings, e.g. best_params.json")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
     )
+    parser.add_argument(
+        "--imgsz",
+        type=int,
+        default=0,
+        help="baseline training size (default: image_size)",
+    )
+    parser.add_argument("--baseline-epochs", type=int, default=150)
+    parser.add_argument("--base", default="full", help="compare: what to compare with")
     parser.add_argument("--tag", default="", help="compare the _tuned results")
     parser.add_argument("--population", type=int, default=20)
     parser.add_argument("--iterations", type=int, default=50)
@@ -188,7 +206,9 @@ def main() -> None:
     elif args.command == "pool":
         print(json.dumps(engine.pooled(run_dir, cfg.n_folds), indent=2))
     elif args.command == "compare":
-        result = engine.compare(args.out, args.variant, cfg.n_folds, tag=args.tag)
+        result = engine.compare(
+            args.out, args.variant, cfg.n_folds, base=args.base, tag=args.tag
+        )
         print(json.dumps(result, indent=2))
     elif args.command == "budget":
         print(json.dumps(verify.budget(cfg), indent=2))
@@ -198,6 +218,15 @@ def main() -> None:
         print(json.dumps(verify.fheo_against_random(), indent=2))
     elif args.command == "check-filter":
         print(json.dumps(verify.filter_table(args.data, cfg), indent=2))
+    elif args.command == "baseline":
+        from . import baseline
+
+        for fold in folds:
+            folder = args.out / baseline.folder_name(args.imgsz) / f"fold_{fold}"
+            baseline.train(args.data, folder, fold, cfg, args)
+            print(
+                json.dumps(baseline.score(args.data, folder, fold, cfg, args), indent=2)
+            )
     elif args.command == "check-misses":
         print(
             json.dumps(

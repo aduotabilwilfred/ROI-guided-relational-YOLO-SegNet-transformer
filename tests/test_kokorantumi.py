@@ -1,5 +1,6 @@
 """Run with: PYTHONPATH=src python -m pytest tests -q   (CPU, no downloads)."""
 
+import argparse
 import csv
 import json
 import random
@@ -287,3 +288,34 @@ def test_where_it_fails_groups_by_size_and_centre(data, tmp_path):
     assert sum(v["images"] for v in result["tumour_size"].values()) == sum(
         v["images"] for v in result["centre"].values()
     )
+
+
+def test_baseline_writes_rows_that_compare_can_read(data, tmp_path):
+    from kokorantumi import baseline
+
+    cfg = Config.from_dict(SMALL)
+    args = SimpleNamespace(baseline_epochs=1, imgsz=128, device="cpu")
+    folder = tmp_path / "runs" / baseline.NAME / "fold_0"
+    baseline.train(data, folder, 0, cfg, args)  # fetches yolov8s-seg.pt
+    result = baseline.score(data, folder, 0, cfg, args)
+    assert set(result) == {"top1", "_all"}
+    assert 0.0 <= result["top1"]["map50"] <= 1.0
+    rows = json.loads((folder / "predictions.json").read_text())
+    assert all(0.0 <= r["dice"] <= 1.0 for r in rows)
+    ours = tmp_path / "runs" / "full" / "fold_0"
+    ours.mkdir(parents=True)
+    (ours / "predictions.json").write_text(json.dumps(rows))
+    (ours / "filter.json").write_text("null")
+    compared = engine.compare(tmp_path / "runs", baseline.NAME, 5)
+    assert compared["dice_difference"]["mean"] == pytest.approx(0.0)
+
+
+def test_larger_sizes_are_variants_and_baseline_folders_say_their_size():
+    from kokorantumi import baseline
+
+    assert cli.ABLATIONS["size_768"] == {"image_size": 768, "batch_size": 8}
+    assert baseline.folder_name() == "yolov8s_seg"
+    assert baseline.folder_name(768) == "yolov8s_seg_768"
+    assert cli._variant_name("yolov8s_seg_768") == "yolov8s_seg_768"
+    with pytest.raises(argparse.ArgumentTypeError):
+        cli._variant_name("nonsense")
