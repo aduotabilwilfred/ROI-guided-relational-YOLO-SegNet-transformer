@@ -270,3 +270,19 @@ def test_either_rule_only_adds_positives(data, tmp_path):
     )
     assert either["test"]["tp"] >= plain["test"]["tp"]
     assert either["test"]["fp"] >= plain["test"]["fp"]
+
+
+def test_where_it_fails_groups_by_size_and_centre(data, tmp_path):
+    cfg = Config.from_dict(SMALL)
+    engine.train_fold(data, tmp_path / "run", 0, cfg, "cpu", test=True)
+    result = verify.where_it_fails(data, tmp_path / "run", 0)
+    assert set(result["tumour_size"]) == {
+        "smallest third",
+        "middle third",
+        "largest third",
+    }
+    shares = [v["share_of_image"][0] for v in result["tumour_size"].values()]
+    assert shares == sorted(shares)
+    assert sum(v["images"] for v in result["tumour_size"].values()) == sum(
+        v["images"] for v in result["centre"].values()
+    )

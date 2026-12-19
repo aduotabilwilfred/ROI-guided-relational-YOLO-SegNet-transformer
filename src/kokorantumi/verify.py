@@ -144,3 +144,61 @@ def source_confound(data_dir: Path, cfg: Config, epochs: int = 300) -> dict:
         "border_only_balanced_accuracy": float(np.mean(scores)),
         "images_per_centre": centres,
     }
+
+
+def _polygon_share(label_file: Path) -> float:
+    """Share of the image covered by the (largest) tumour outline."""
+    best = 0.0
+    for line in label_file.read_text().splitlines():
+        values = [float(v) for v in line.split()[1:]]
+        points = np.array(values).reshape(-1, 2)
+        if len(points) >= 3:
+            x, y = points[:, 0], points[:, 1]
+            area = 0.5 * abs(np.dot(x, np.roll(y, 1)) - np.dot(y, np.roll(x, 1)))
+            best = max(best, float(area))
+    return best
+
+
+def where_it_fails(data_dir: Path, run_dir: Path, fold: int, tag: str = "") -> dict:
+    """Misses and Dice by tumour size and by hospital, on the test images."""
+    rows = json.loads((run_dir / f"predictions{tag}.json").read_text())
+    manifest = {
+        Path(r["image_path"]).name: r
+        for r in json.loads((data_dir / "manifest.json").read_text())
+    }
+    for row in rows:
+        record = manifest[row["name"]]
+        row["centre"] = record["center"] or "unknown"
+        row["share"] = (
+            _polygon_share(Path(record["label_path"])) if row["has_tumour"] else 0.0
+        )
+
+    def summary(group):
+        return {
+            "images": len(group),
+            "found_by_classifier": float(
+                np.mean([r["probability"] >= 0.5 for r in group])
+            ),
+            "got_a_mask": float(np.mean([r["predicted_pixels"] > 0 for r in group])),
+            "dice": float(np.mean([r["dice"] for r in group])),
+        }
+
+    tumours = sorted((r for r in rows if r["has_tumour"]), key=lambda r: r["share"])
+    thirds = np.array_split(np.arange(len(tumours)), 3)
+    result = {"tumour_size": {}, "centre": {}, "normal_images_by_centre": {}}
+    for name, index in zip(("smallest third", "middle third", "largest third"), thirds):
+        group = [tumours[i] for i in index]
+        result["tumour_size"][name] = {
+            **summary(group),
+            "share_of_image": [group[0]["share"], group[-1]["share"]],
+        }
+    for centre in sorted({r["centre"] for r in tumours}):
+        group = [r for r in tumours if r["centre"] == centre]
+        result["centre"][centre] = summary(group)
+    for centre in sorted({r["centre"] for r in rows if not r["has_tumour"]}):
+        group = [r for r in rows if not r["has_tumour"] and r["centre"] == centre]
+        result["normal_images_by_centre"][centre] = {
+            "images": len(group),
+            "called_tumour": float(np.mean([r["probability"] >= 0.5 for r in group])),
+        }
+    return result

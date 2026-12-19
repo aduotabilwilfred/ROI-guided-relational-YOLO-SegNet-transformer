@@ -123,6 +123,7 @@ def main() -> None:
             "check-fheo",
             "check-filter",
             "check-confound",
+            "check-misses",
         ],
     )
     parser.add_argument("--raw", type=Path, help="BTXRD folder (prepare)")
@@ -197,6 +198,15 @@ def main() -> None:
         print(json.dumps(verify.fheo_against_random(), indent=2))
     elif args.command == "check-filter":
         print(json.dumps(verify.filter_table(args.data, cfg), indent=2))
+    elif args.command == "check-misses":
+        print(
+            json.dumps(
+                verify.where_it_fails(
+                    args.data, run_dir / f"fold_{folds[0]}", folds[0], args.tag
+                ),
+                indent=2,
+            )
+        )
     elif args.command == "check-confound":
         print(json.dumps(verify.source_confound(args.data, cfg), indent=2))
 
