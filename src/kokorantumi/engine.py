@@ -360,34 +360,58 @@ def mask_score(rows) -> float:
     return total / len(rows)
 
 
+GATE_GRID = (0.0, 0.3, 0.5, 0.7, 0.8, 0.9)
+
+
+def gated_score(rows, gate: float) -> float:
+    """mask_score if every image below `gate` had its mask removed: a tumour
+    image then scores 0, a normal image 1. Needs no new inference."""
+    total = 0.0
+    for r in rows:
+        if r["probability"] < gate:
+            total += 0.0 if r["has_tumour"] else 1.0
+        else:
+            total += r["dice"] if r["has_tumour"] else float(r["predicted_pixels"] == 0)
+    return total / len(rows)
+
+
 def choose_conf(
-    data_dir: Path, out_dir: Path, fold: int, device: str, grid=CONF_GRID
+    data_dir: Path,
+    out_dir: Path,
+    fold: int,
+    device: str,
+    grid=CONF_GRID,
+    gates=GATE_GRID,
 ) -> dict:
-    """Pick the detection confidence on the validation fold, then test once."""
+    """Pick the detection confidence and the mask gate (no mask below this
+    tumour probability) on the validation fold, then test once."""
     state = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
     base = Config.from_dict({**state["config"], "pretrained": ""})
     model = Kokorantumi(base).to(device)
     model.load_state_dict(state["model"])
     records = load_split(data_dir, fold, base)["val"]
-    table = {}
+    table, best, best_score = {}, (grid[0], gates[0]), -1.0
     for conf in grid:
-        cfg = Config.from_dict({**base.to_dict(), "conf": conf})
+        cfg = Config.from_dict({**base.to_dict(), "conf": conf, "mask_gate": 0.0})
         model.cfg = cfg
         rows, _ = evaluate(model, records, cfg, state["sg"], device, with_hd95=False)
         summary = metrics.summarise(rows)
+        by_gate = {str(g): gated_score(rows, g) for g in gates}
         table[str(conf)] = {
-            "score": mask_score(rows),
+            "score": by_gate[str(gates[0])],
             "dice_on_tumours": summary["dice_per_image"],
             "false_mask_rate": summary["false_mask_rate"],
+            "score_by_gate": by_gate,
         }
-    best = max(table, key=lambda key: table[key]["score"])
+        for gate in gates:  # strict ">" keeps the lower gate on a tie
+            if by_gate[str(gate)] > best_score:
+                best, best_score = (conf, gate), by_gate[str(gate)]
+    chosen = {"conf": float(best[0]), "mask_gate": float(best[1])}
     (out_dir / "conf_sweep.json").write_text(
-        json.dumps({"validation": table, "chosen": float(best)}, indent=2)
+        json.dumps({"validation": table, "chosen": chosen}, indent=2)
     )
-    result = test_fold(
-        data_dir, out_dir, fold, device, {"conf": float(best)}, tag="_tuned"
-    )
-    return {"validation": table, "chosen": float(best), **result}
+    result = test_fold(data_dir, out_dir, fold, device, chosen, tag="_tuned")
+    return {"validation": table, "chosen": chosen, **result}
 
 
 def pooled(out_dir: Path, folds: int) -> dict:

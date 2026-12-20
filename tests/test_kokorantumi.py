@@ -232,12 +232,31 @@ def test_confidence_is_chosen_on_validation_and_tested_once(tmp_path):
     prepare(root, data, cfg)
     folder = tmp_path / "runs" / "full" / "fold_0"
     engine.train_fold(data, folder, 0, cfg, "cpu", test=False)
-    result = engine.choose_conf(data, folder, 0, "cpu", grid=(0.001, 0.5))
-    assert result["chosen"] in (0.001, 0.5)
+    result = engine.choose_conf(
+        data, folder, 0, "cpu", grid=(0.001, 0.5), gates=(0.0, 0.9)
+    )
+    assert result["chosen"]["conf"] in (0.001, 0.5)
+    assert result["chosen"]["mask_gate"] in (0.0, 0.9)
     assert (folder / "conf_sweep.json").exists()
     assert (folder / "metrics_tuned.json").exists()
     assert not (folder / "metrics.json").exists()  # the original is untouched
-    assert result["settings"] == {"conf": result["chosen"]}
+    assert result["settings"] == result["chosen"]
+
+
+def test_gate_scores_match_removing_masks():
+    rows = [
+        {"has_tumour": True, "dice": 0.8, "probability": 0.9, "predicted_pixels": 5},
+        {"has_tumour": True, "dice": 0.6, "probability": 0.2, "predicted_pixels": 5},
+        {"has_tumour": False, "dice": 0.0, "probability": 0.4, "predicted_pixels": 7},
+        {"has_tumour": False, "dice": 1.0, "probability": 0.1, "predicted_pixels": 0},
+    ]
+    assert (
+        engine.gated_score(rows, 0.0)
+        == engine.mask_score(rows)
+        == (0.8 + 0.6 + 0 + 1) / 4
+    )
+    # gate 0.5 removes the 0.2 tumour mask (0.6 -> 0) and the 0.4 false mask (0 -> 1)
+    assert engine.gated_score(rows, 0.5) == (0.8 + 0 + 1 + 1) / 4
 
 
 def test_mosaic_keeps_boxes_on_their_tumours():

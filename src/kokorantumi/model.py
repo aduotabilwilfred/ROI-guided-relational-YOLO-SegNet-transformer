@@ -285,6 +285,8 @@ class Kokorantumi(nn.Module):
             probability = float(logits[i].sigmoid())
             if self.cfg.decision == "either" and len(scores):
                 probability = max(probability, float(scores.max()))
+            if probability < self.cfg.mask_gate:
+                mask = torch.zeros_like(mask)
             results.append(
                 {
                     "mask": mask,

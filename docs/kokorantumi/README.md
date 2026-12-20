@@ -76,6 +76,12 @@ image with a mask counts as a miss, so a lower value is not free.
 `test --set conf=0.1` re-scores with one value. mAP now uses every box down to
 0.001; earlier results kept only boxes at 0.25 or above, which understated it.
 
+The mask comes from the detector's box, not the classifier, so the classifier's
+0.5 cut-off changes accuracy and AUC but never Dice. `mask_gate` is the setting
+that links them: no mask is drawn when the tumour probability is below it
+(default 0, off). `choose-conf` also tries gates 0 to 0.9 together with each
+confidence, using the validation images only, and tests the best pair once.
+
 ## Trying to improve the detector
 - `--variant detector_aug`: during the 100 detector epochs only, half of the training
   images are 4-image mosaics, cropped and resized back. A tumour is kept only if
