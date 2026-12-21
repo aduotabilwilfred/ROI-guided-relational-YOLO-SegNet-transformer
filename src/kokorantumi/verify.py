@@ -200,6 +200,8 @@ def where_it_fails(data_dir: Path, run_dir: Path, fold: int, tag: str = "") -> d
     result = {"tumour_size": {}, "centre": {}, "normal_images_by_centre": {}}
     for name, index in zip(("smallest third", "middle third", "largest third"), thirds):
         group = [tumours[i] for i in index]
+        if not group:  # too few tumour images to split into thirds
+            continue
         result["tumour_size"][name] = {
             **summary(group),
             "share_of_image": [group[0]["share"], group[-1]["share"]],
