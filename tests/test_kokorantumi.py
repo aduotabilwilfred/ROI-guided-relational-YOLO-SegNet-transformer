@@ -338,3 +338,32 @@ def test_larger_sizes_are_variants_and_baseline_folders_say_their_size():
     assert cli._variant_name("yolov8s_seg_768") == "yolov8s_seg_768"
     with pytest.raises(argparse.ArgumentTypeError):
         cli._variant_name("nonsense")
+
+
+def test_summary_and_operating_points(tmp_path):
+    def rows(shift):
+        return [
+            {
+                "name": f"{i}",
+                "has_tumour": i % 2 == 0,
+                "probability": min(1.0, 0.1 * i + shift),
+                "dice": 0.5,
+                "jaccard": 0.4,
+                "inter": 1,
+                "total": 2,
+                "predicted_pixels": 1,
+                "hd95": 3.0,
+            }
+            for i in range(10)
+        ]
+
+    for fold, shift in ((0, 0.0), (2, 0.05)):
+        folder = tmp_path / "full" / f"fold_{fold}"
+        folder.mkdir(parents=True)
+        (folder / "predictions.json").write_text(json.dumps(rows(shift)))
+    result = engine.summary(tmp_path, "full", 5)
+    assert result["folds_done"] == [0, 2]  # unfinished folds are skipped
+    assert set(result["per_fold"]) == {"0", "2"}
+    point = result["operating_points"]["0.8"]
+    assert point["recall"] >= 0.8 and 0 <= point["specificity"] <= 1
+    assert result["per_fold"]["0"]["tumour_images"] == 5

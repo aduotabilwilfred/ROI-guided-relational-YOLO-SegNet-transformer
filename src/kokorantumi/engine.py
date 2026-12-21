@@ -432,6 +432,68 @@ def pooled(out_dir: Path, folds: int) -> dict:
     return summary
 
 
+def operating_points(rows, recalls=(0.8, 0.85, 0.9)) -> dict:
+    """Read off the tumour-probability curve: for each recall target, the
+    highest cut-off that still finds that share of tumours, and the share of
+    normal images left clean there. Read from test images, so descriptive only."""
+    positives = sorted(
+        (r["probability"] for r in rows if r["has_tumour"]), reverse=True
+    )
+    negatives = [r["probability"] for r in rows if not r["has_tumour"]]
+    points = {}
+    for target in recalls:
+        if not positives or not negatives:
+            break
+        cut = positives[int(np.ceil(target * len(positives))) - 1]
+        points[str(target)] = {
+            "cutoff": float(cut),
+            "recall": sum(p >= cut for p in positives) / len(positives),
+            "specificity": sum(p < cut for p in negatives) / len(negatives),
+        }
+    return points
+
+
+SUMMARY_KEYS = ("recall", "specificity", "accuracy", "auc", "dice_per_image")
+
+
+def summary(out_dir: Path, variant: str, folds: int, tag: str = "") -> dict:
+    """Per-fold table, mean and spread across folds, and the pooled result of
+    every finished fold of one variant."""
+    per_fold, pooled_rows = {}, []
+    for fold in range(folds):
+        path = out_dir / variant / f"fold_{fold}" / f"predictions{tag}.json"
+        if not path.exists():
+            continue
+        rows = json.loads(path.read_text())
+        pooled_rows += rows
+        found = metrics.summarise(rows)
+        per_fold[str(fold)] = {
+            **{k: found[k] for k in (*SUMMARY_KEYS, "false_mask_rate")},
+            "tumour_images": sum(r["has_tumour"] for r in rows),
+            "normal_images": sum(not r["has_tumour"] for r in rows),
+        }
+    if not per_fold:
+        raise SystemExit(f"no finished folds for {variant}{tag} under {out_dir}")
+    spread = {
+        key: {
+            "mean": float(np.mean([f[key] for f in per_fold.values()])),
+            "sd": float(np.std([f[key] for f in per_fold.values()])),
+        }
+        for key in (*SUMMARY_KEYS, "false_mask_rate")
+    }
+    pooled_all = metrics.summarise(pooled_rows)
+    return {
+        "variant": variant + tag,
+        "folds_done": sorted(int(k) for k in per_fold),
+        "per_fold": per_fold,
+        "mean_over_folds": spread,
+        "pooled": {
+            k: pooled_all[k] for k in (*SUMMARY_KEYS, "false_mask_rate", "dice_ci95")
+        },
+        "operating_points": operating_points(pooled_rows),
+    }
+
+
 def compare(
     out_dir: Path, variant: str, folds: int, base: str = "full", tag: str = ""
 ) -> dict:

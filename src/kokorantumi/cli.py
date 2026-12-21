@@ -124,6 +124,7 @@ def main() -> None:
             "train",
             "test",
             "pool",
+            "summary",
             "compare",
             "choose-conf",
             "tune",
@@ -205,6 +206,9 @@ def main() -> None:
             print(json.dumps(result, indent=2))
     elif args.command == "pool":
         print(json.dumps(engine.pooled(run_dir, cfg.n_folds), indent=2))
+    elif args.command == "summary":
+        result = engine.summary(args.out, args.variant, cfg.n_folds, tag=args.tag)
+        print(json.dumps(result, indent=2))
     elif args.command == "compare":
         result = engine.compare(
             args.out, args.variant, cfg.n_folds, base=args.base, tag=args.tag
