@@ -431,3 +431,10 @@ def test_flip_tta_runs_and_keeps_the_output_shape(tmp_path):
     paired = engine.compare_tags(tmp_path / "runs", "full", 0, "_tta1")
     assert len(paired["dice_difference"]["ci95"]) == 2
     assert set(paired["metrics"]["recall"]) == {"plain", "_tta1"}
+
+
+def test_cli_knows_the_compare_tags_options(capsys):
+    with pytest.raises(SystemExit) as stop:  # --help exits 0 once the parser builds
+        cli.main(["compare-tags", "--help"])
+    assert stop.value.code == 0
+    assert "--base-tag" in capsys.readouterr().out

@@ -115,7 +115,7 @@ def tune(args, cfg: Config) -> None:
     print(json.dumps(winner, indent=2))
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(prog="kokorantumi")
     parser.add_argument(
         "command",
@@ -144,6 +144,9 @@ def main() -> None:
     parser.add_argument(
         "--fold", default="0", help="0-4, all, or holdout (the 70/15/15 split)"
     )
+    parser.add_argument(
+        "--base-tag", default="", help="compare-tags: the tag to compare against"
+    )
     parser.add_argument("--variant", default="full", type=_variant_name)
     parser.add_argument("--config", help="JSON file of settings, e.g. best_params.json")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
@@ -163,7 +166,7 @@ def main() -> None:
     parser.add_argument("--iterations", type=int, default=50)
     parser.add_argument("--proxy-epochs", type=int, default=8)
     parser.add_argument("--final-epochs", type=int, default=20)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     cfg = build_config(args)
 
     if args.command == "prepare":
