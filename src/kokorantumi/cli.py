@@ -145,6 +145,9 @@ def main(argv: list[str] | None = None) -> None:
         "--fold", default="0", help="0-4, all, or holdout (the 70/15/15 split)"
     )
     parser.add_argument(
+        "--part", default="test", choices=("test", "val"), help="test: images to score"
+    )
+    parser.add_argument(
         "--base-tag", default="", help="compare-tags: the tag to compare against"
     )
     parser.add_argument("--variant", default="full", type=_variant_name)
@@ -202,9 +205,13 @@ def main(argv: list[str] | None = None) -> None:
                 fold,
                 args.device,
                 changed,
-                tag="_" + "_".join(f"{k}{v}" for k, v in changed.items())
-                if changed
-                else "",
+                tag=("_val" if args.part == "val" else "")
+                + (
+                    "_" + "_".join(f"{k}{v}" for k, v in changed.items())
+                    if changed
+                    else ""
+                ),
+                part=args.part,
             )
             print(json.dumps(result, indent=2))
     elif args.command == "choose-conf":

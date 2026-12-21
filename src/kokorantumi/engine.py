@@ -322,8 +322,10 @@ def test_fold(
     device: str,
     overrides: dict | None = None,
     tag: str = "",
+    part: str = "test",
 ) -> dict:
-    """Evaluate best.pt on the test fold, with detector boxes and with true
+    """Evaluate best.pt on the test fold (or `part="val"`, to decide things
+    without touching the test images), with detector boxes and with true
     boxes (the difference is the detector's share of the error).
 
     `overrides` changes inference settings only (e.g. conf); `tag` keeps the
@@ -332,11 +334,12 @@ def test_fold(
     cfg = Config.from_dict({**state["config"], **(overrides or {}), "pretrained": ""})
     model = Kokorantumi(cfg).to(device)
     model.load_state_dict(state["model"])
-    records = load_split(data_dir, fold, cfg)["test"]
+    records = load_split(data_dir, fold, cfg)[part]
     rows, detections = evaluate(model, records, cfg, state["sg"], device)
     oracle_rows, _ = evaluate(model, records, cfg, state["sg"], device, oracle=True)
     result = {
         "test": report(rows, detections),
+        "part": part,
         "test_with_true_boxes": metrics.summarise(oracle_rows),
     }
     result["settings"] = overrides or {}
@@ -516,7 +519,7 @@ def compare_tags(
     ]
     keys = ("dice_per_image", "recall", "specificity", "auc", "false_mask_rate")
     summary = {t: metrics.summarise(rows[t]) for t in rows}
-    return {
+    result = {
         "metrics": {
             key: {base_tag or "plain": summary[base_tag][key], tag: summary[tag][key]}
             for key in keys
@@ -527,6 +530,8 @@ def compare_tags(
             "ci95": metrics.bootstrap(difference, np.mean),
         },
     }
+    (folder / f"compare{tag}.json").write_text(json.dumps(result, indent=2))
+    return result
 
 
 def compare(

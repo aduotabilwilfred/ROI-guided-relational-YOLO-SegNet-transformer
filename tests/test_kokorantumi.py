@@ -428,6 +428,14 @@ def test_flip_tta_runs_and_keeps_the_output_shape(tmp_path):
     rows = json.loads((folder / "predictions_tta1.json").read_text())
     assert len(rows) == len(json.loads((folder / "predictions.json").read_text()))
     assert 0 <= flipped["test"]["auc"] <= 1 and plain["test"]["auc"] >= 0
+    engine.test_fold(data, folder, 0, "cpu", {}, tag="_val", part="val")
+    engine.test_fold(data, folder, 0, "cpu", {"tta": 1}, tag="_val_tta1", part="val")
+    on_val = engine.compare_tags(tmp_path / "runs", "full", 0, "_val_tta1", "_val")
+    assert (folder / "compare_val_tta1.json").exists() and on_val["dice_difference"]
+    # validation images are not test images
+    assert [
+        r["name"] for r in json.loads((folder / "predictions_val.json").read_text())
+    ] != [r["name"] for r in json.loads((folder / "predictions.json").read_text())]
     paired = engine.compare_tags(tmp_path / "runs", "full", 0, "_tta1")
     assert len(paired["dice_difference"]["ci95"]) == 2
     assert set(paired["metrics"]["recall"]) == {"plain", "_tta1"}
