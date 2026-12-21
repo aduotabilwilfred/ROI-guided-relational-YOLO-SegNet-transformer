@@ -103,6 +103,45 @@ def assign_folds(records: list[dict], n_folds: int, seed: int) -> None:
                 record["fold"] = fold
 
 
+HOLDOUT_FRACTIONS = {"train": 0.70, "val": 0.15, "test": 0.15}
+
+
+def assign_holdout(
+    records: list[dict], seed: int, fractions: dict[str, float] | None = None
+) -> None:
+    """Give each record a "holdout" role (train/val/test) for one final split.
+
+    Whole source groups go to one part, so near-duplicates never straddle
+    train and test. Groups are balanced by tumour presence and, when the
+    record has one, by centre: each such stream is shuffled, then every group
+    goes to the part furthest below its target share.
+    """
+    import random
+
+    fractions = fractions or HOLDOUT_FRACTIONS
+    rng = random.Random(seed)
+    groups = group_by_source(records)
+    streams: dict[tuple, list[str]] = defaultdict(list)
+    for source_id, items in groups.items():
+        key = (
+            any(r["has_tumour"] for r in items),
+            min({r.get("center", "") for r in items}),
+        )
+        streams[key].append(source_id)
+    for key in sorted(streams):
+        sources = sorted(streams[key])
+        rng.shuffle(sources)
+        total = sum(len(groups[s]) for s in sources)
+        given = {part: 0 for part in fractions}
+        for source_id in sources:
+            part = max(
+                fractions, key=lambda p: (fractions[p] * total - given[p]) / total
+            )
+            given[part] += len(groups[source_id])
+            for record in groups[source_id]:
+                record["holdout"] = part
+
+
 def cv_roles(fold: int, n_folds: int = N_FOLDS) -> dict[int, str]:
     """Map every fold index to its role for one CV iteration.
 

@@ -456,11 +456,11 @@ def operating_points(rows, recalls=(0.8, 0.85, 0.9)) -> dict:
 SUMMARY_KEYS = ("recall", "specificity", "accuracy", "auc", "dice_per_image")
 
 
-def summary(out_dir: Path, variant: str, folds: int, tag: str = "") -> dict:
+def summary(out_dir: Path, variant: str, folds, tag: str = "") -> dict:
     """Per-fold table, mean and spread across folds, and the pooled result of
     every finished fold of one variant."""
     per_fold, pooled_rows = {}, []
-    for fold in range(folds):
+    for fold in range(folds) if isinstance(folds, int) else folds:
         path = out_dir / variant / f"fold_{fold}" / f"predictions{tag}.json"
         if not path.exists():
             continue

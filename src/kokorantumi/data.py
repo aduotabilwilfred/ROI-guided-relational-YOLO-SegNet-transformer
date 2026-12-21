@@ -18,7 +18,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from data.make_folds import assign_folds, cv_roles, fold_summary
+from data.make_folds import assign_folds, assign_holdout, cv_roles, fold_summary
 from data.osgdf_preprocessing import apply_sg_filter
 from data.prepare_btxrd import convert, print_report
 from data.prepare_dataset import Letterbox, parse_label_file
@@ -70,6 +70,9 @@ def check_tumour_flags(raw_dir: Path, labels: Path) -> None:
         )
 
 
+HOLDOUT = 5  # "fold" number of the one-off 70/15/15 split, after folds 0-4
+
+
 def prepare(raw_dir: Path, out_dir: Path, cfg: Config, overlays: int = 24) -> None:
     converted = out_dir / "yolo"
     if converted.exists():
@@ -100,9 +103,19 @@ def prepare(raw_dir: Path, out_dir: Path, cfg: Config, overlays: int = 24) -> No
         for p, cluster in zip(paths, clusters)
     ]
     assign_folds(records, cfg.n_folds, cfg.seed)
+    assign_holdout(records, cfg.seed + 1000)  # separate draw: folds stay as they were
     (out_dir / "manifest.json").write_text(json.dumps(records))
     summary = {
         "folds": fold_summary(records, cfg.n_folds),
+        "holdout": {
+            part: {
+                "images": sum(r["holdout"] == part for r in records),
+                "tumour": sum(
+                    r["holdout"] == part and r["has_tumour"] for r in records
+                ),
+            }
+            for part in ("train", "val", "test")
+        },
         "clusters": len(set(clusters)),
         "largest_cluster": largest,
     }
@@ -113,8 +126,12 @@ def prepare(raw_dir: Path, out_dir: Path, cfg: Config, overlays: int = 24) -> No
 
 def load_split(out_dir: Path, fold: int, cfg: Config) -> dict[str, list[dict]]:
     records = json.loads((out_dir / "manifest.json").read_text())
-    roles = cv_roles(fold, cfg.n_folds)
     split = {"train": [], "val": [], "test": []}
+    if fold == HOLDOUT:
+        for record in records:
+            split[record["holdout"]].append(record)
+        return split
+    roles = cv_roles(fold, cfg.n_folds)
     for record in records:
         split[roles[record["fold"]]].append(record)
     return split

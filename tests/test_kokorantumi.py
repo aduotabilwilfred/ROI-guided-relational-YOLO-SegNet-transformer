@@ -367,3 +367,27 @@ def test_summary_and_operating_points(tmp_path):
     point = result["operating_points"]["0.8"]
     assert point["recall"] >= 0.8 and 0 <= point["specificity"] <= 1
     assert result["per_fold"]["0"]["tumour_images"] == 5
+
+
+def test_holdout_split_is_grouped_and_roughly_70_15_15(tmp_path):
+    from kokorantumi.data import HOLDOUT, load_split
+
+    root = tmp_path / "raw"
+    make_btxrd(root, count=60)
+    data = tmp_path / "data"
+    cfg = Config.from_dict(SMALL)
+    prepare(root, data, cfg)
+    split = load_split(data, HOLDOUT, cfg)
+    sizes = {k: len(v) for k, v in split.items()}
+    assert sum(sizes.values()) == 60
+    assert sizes["train"] > sizes["val"] and sizes["train"] > sizes["test"]
+    assert 0.55 <= sizes["train"] / 60 <= 0.85
+    clusters = {k: {r["source_id"] for r in v} for k, v in split.items()}
+    assert not clusters["train"] & clusters["test"]
+    assert not clusters["train"] & clusters["val"]
+    assert not clusters["val"] & clusters["test"]
+    assert any(r["has_tumour"] for r in split["test"])
+    # the five-fold assignment is not disturbed by the extra split
+    assert {r["fold"] for r in split["train"] + split["val"] + split["test"]} <= set(
+        range(5)
+    )

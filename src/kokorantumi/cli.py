@@ -10,7 +10,7 @@ import torch
 
 from . import engine, fheo, verify
 from .config import Config
-from .data import prepare
+from .data import HOLDOUT, prepare
 
 # Gap 2 and 3 experiments: each changes one thing from the full model.
 ABLATIONS = {
@@ -140,7 +140,9 @@ def main() -> None:
     parser.add_argument("--raw", type=Path, help="BTXRD folder (prepare)")
     parser.add_argument("--data", type=Path, default=Path("outputs/kokorantumi/data"))
     parser.add_argument("--out", type=Path, default=Path("outputs/kokorantumi/runs"))
-    parser.add_argument("--fold", default="0", help="0-4 or all")
+    parser.add_argument(
+        "--fold", default="0", help="0-4, all, or holdout (the 70/15/15 split)"
+    )
     parser.add_argument("--variant", default="full", type=_variant_name)
     parser.add_argument("--config", help="JSON file of settings, e.g. best_params.json")
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
@@ -174,7 +176,10 @@ def main() -> None:
         return
 
     run_dir = args.out / args.variant
-    folds = range(cfg.n_folds) if args.fold == "all" else [int(args.fold)]
+    if args.fold == "holdout":
+        folds = [HOLDOUT]
+    else:
+        folds = range(cfg.n_folds) if args.fold == "all" else [int(args.fold)]
     if args.command == "train":
         for fold in folds:
             result = engine.train_fold(
@@ -207,7 +212,12 @@ def main() -> None:
     elif args.command == "pool":
         print(json.dumps(engine.pooled(run_dir, cfg.n_folds), indent=2))
     elif args.command == "summary":
-        result = engine.summary(args.out, args.variant, cfg.n_folds, tag=args.tag)
+        result = engine.summary(
+            args.out,
+            args.variant,
+            folds if args.fold == "holdout" else cfg.n_folds,
+            tag=args.tag,
+        )
         print(json.dumps(result, indent=2))
     elif args.command == "compare":
         result = engine.compare(
