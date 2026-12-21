@@ -19,6 +19,7 @@ from ultralytics.nn.tasks import DetectionModel
 from utils.bilra_attention import BiLevelRoutingAttention
 
 from .config import Config
+from .tta import flip_boxes, fuse_boxes
 
 SPPF_INDEX = 9
 FEATURE_LAYERS = (2, 15, 18, 21)  # P2, N3, N4, N5
@@ -268,7 +269,22 @@ class Kokorantumi(nn.Module):
         features, raw, logits = self.encode(images)
         # Every box down to 0.001 is returned so mAP sees the whole ranking;
         # only boxes at or above cfg.conf become regions for the mask decoder.
-        found = self.detections(raw, 0.001, max(100, self.cfg.max_rois))
+        limit = max(100, self.cfg.max_rois)
+        found = self.detections(raw, 0.001, limit)
+        flipped_probability = None
+        if self.cfg.tta:
+            _, raw_flip, logits_flip = self.encode(images.flip(-1))
+            size = self.cfg.image_size
+            found = [
+                fuse_boxes(
+                    [(boxes, scores), (flip_boxes(boxes_f, size), scores_f)],
+                    limit=limit,
+                )
+                for (boxes, scores), (boxes_f, scores_f) in zip(
+                    found, self.detections(raw_flip, 0.001, limit)
+                )
+            ]
+            flipped_probability = logits_flip.sigmoid()
         results = []
         for i, (boxes, scores) in enumerate(found):
             confident = boxes[scores >= self.cfg.conf]
@@ -283,6 +299,8 @@ class Kokorantumi(nn.Module):
             else:
                 mask = images.new_zeros(images.shape[-2:])
             probability = float(logits[i].sigmoid())
+            if flipped_probability is not None:
+                probability = (probability + float(flipped_probability[i])) / 2
             if self.cfg.decision == "either" and len(scores):
                 probability = max(probability, float(scores.max()))
             if probability < self.cfg.mask_gate:

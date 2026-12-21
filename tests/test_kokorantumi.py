@@ -237,7 +237,7 @@ def test_confidence_is_chosen_on_validation_and_tested_once(tmp_path):
     )
     assert result["chosen"]["conf"] in (0.001, 0.5)
     assert result["chosen"]["mask_gate"] in (0.0, 0.9)
-    assert (folder / "conf_sweep.json").exists()
+    assert (folder / "conf_sweep_tuned.json").exists()
     assert (folder / "metrics_tuned.json").exists()
     assert not (folder / "metrics.json").exists()  # the original is untouched
     assert result["settings"] == result["chosen"]
@@ -391,3 +391,43 @@ def test_holdout_split_is_grouped_and_roughly_70_15_15(tmp_path):
     assert {r["fold"] for r in split["train"] + split["val"] + split["test"]} <= set(
         range(5)
     )
+
+
+def test_fuse_boxes_merges_overlaps_and_discounts_single_views():
+    import torch
+
+    from kokorantumi.tta import flip_boxes, fuse_boxes
+
+    a = (torch.tensor([[10.0, 10, 50, 50]]), torch.tensor([0.8]))
+    b = (
+        torch.tensor([[12.0, 10, 52, 50], [100, 100, 140, 140]]),
+        torch.tensor([0.6, 0.5]),
+    )
+    boxes, scores = fuse_boxes([a, b])
+    assert len(boxes) == 2  # the two overlapping boxes merged, the far one stays
+    assert abs(float(scores[0]) - 0.7) < 1e-6  # mean of 0.8 and 0.6, seen twice
+    assert abs(float(scores[1]) - 0.25) < 1e-6  # 0.5 seen in one of two views
+    assert 10 <= float(boxes[0, 0]) <= 12
+    flipped = flip_boxes(torch.tensor([[10.0, 5, 40, 20]]), 100)
+    assert flipped.tolist() == [[60.0, 5.0, 90.0, 20.0]]
+    empty = fuse_boxes([(torch.zeros(0, 4), torch.zeros(0))] * 2)
+    assert len(empty[0]) == 0
+
+
+def test_flip_tta_runs_and_keeps_the_output_shape(tmp_path):
+    root = tmp_path / "raw"
+    make_btxrd(root, count=30)
+    data = tmp_path / "data"
+    cfg = Config.from_dict(SMALL)
+    prepare(root, data, cfg)
+    folder = tmp_path / "runs" / "full" / "fold_0"
+    engine.train_fold(data, folder, 0, cfg, "cpu", test=False)
+    plain = engine.test_fold(data, folder, 0, "cpu", {}, tag="")
+    flipped = engine.test_fold(data, folder, 0, "cpu", {"tta": 1}, tag="_tta1")
+    assert (folder / "predictions_tta1.json").exists()
+    rows = json.loads((folder / "predictions_tta1.json").read_text())
+    assert len(rows) == len(json.loads((folder / "predictions.json").read_text()))
+    assert 0 <= flipped["test"]["auc"] <= 1 and plain["test"]["auc"] >= 0
+    paired = engine.compare_tags(tmp_path / "runs", "full", 0, "_tta1")
+    assert len(paired["dice_difference"]["ci95"]) == 2
+    assert set(paired["metrics"]["recall"]) == {"plain", "_tta1"}

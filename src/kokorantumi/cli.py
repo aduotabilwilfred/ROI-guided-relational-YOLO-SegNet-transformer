@@ -125,6 +125,7 @@ def main() -> None:
             "test",
             "pool",
             "summary",
+            "compare-tags",
             "compare",
             "choose-conf",
             "tune",
@@ -205,8 +206,17 @@ def main() -> None:
             print(json.dumps(result, indent=2))
     elif args.command == "choose-conf":
         for fold in folds:
+            changed = {
+                item.partition("=")[0]: getattr(cfg, item.partition("=")[0])
+                for item in args.set
+            }
             result = engine.choose_conf(
-                args.data, run_dir / f"fold_{fold}", fold, args.device
+                args.data,
+                run_dir / f"fold_{fold}",
+                fold,
+                args.device,
+                settings=changed,
+                tag="_tuned" + "".join(f"_{k}{v}" for k, v in changed.items()),
             )
             print(json.dumps(result, indent=2))
     elif args.command == "pool":
@@ -219,6 +229,15 @@ def main() -> None:
             tag=args.tag,
         )
         print(json.dumps(result, indent=2))
+    elif args.command == "compare-tags":
+        print(
+            json.dumps(
+                engine.compare_tags(
+                    args.out, args.variant, folds[0], args.tag, base_tag=args.base_tag
+                ),
+                indent=2,
+            )
+        )
     elif args.command == "compare":
         result = engine.compare(
             args.out, args.variant, cfg.n_folds, base=args.base, tag=args.tag

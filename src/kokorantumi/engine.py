@@ -382,11 +382,13 @@ def choose_conf(
     device: str,
     grid=CONF_GRID,
     gates=GATE_GRID,
+    settings: dict | None = None,
+    tag: str = "_tuned",
 ) -> dict:
     """Pick the detection confidence and the mask gate (no mask below this
     tumour probability) on the validation fold, then test once."""
     state = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
-    base = Config.from_dict({**state["config"], "pretrained": ""})
+    base = Config.from_dict({**state["config"], **(settings or {}), "pretrained": ""})
     model = Kokorantumi(base).to(device)
     model.load_state_dict(state["model"])
     records = load_split(data_dir, fold, base)["val"]
@@ -407,10 +409,12 @@ def choose_conf(
             if by_gate[str(gate)] > best_score:
                 best, best_score = (conf, gate), by_gate[str(gate)]
     chosen = {"conf": float(best[0]), "mask_gate": float(best[1])}
-    (out_dir / "conf_sweep.json").write_text(
+    (out_dir / f"conf_sweep{tag}.json").write_text(
         json.dumps({"validation": table, "chosen": chosen}, indent=2)
     )
-    result = test_fold(data_dir, out_dir, fold, device, chosen, tag="_tuned")
+    result = test_fold(
+        data_dir, out_dir, fold, device, {**(settings or {}), **chosen}, tag=tag
+    )
     return {"validation": table, "chosen": chosen, **result}
 
 
@@ -491,6 +495,37 @@ def summary(out_dir: Path, variant: str, folds, tag: str = "") -> dict:
             k: pooled_all[k] for k in (*SUMMARY_KEYS, "false_mask_rate", "dice_ci95")
         },
         "operating_points": operating_points(pooled_rows),
+    }
+
+
+def compare_tags(
+    out_dir: Path, variant: str, fold: int, tag: str, base_tag: str = ""
+) -> dict:
+    """Same trained model tested two ways (e.g. with and without flip TTA),
+    on the same images: paired Dice difference over the tumour images."""
+    folder = out_dir / variant / f"fold_{fold}"
+    rows = {
+        t: json.loads((folder / f"predictions{t}.json").read_text())
+        for t in (base_tag, tag)
+    }
+    first, second = rows[base_tag], rows[tag]
+    if [r["name"] for r in first] != [r["name"] for r in second]:
+        raise SystemExit("the two tests used different images")
+    difference = [
+        b["dice"] - a["dice"] for a, b in zip(first, second) if a["has_tumour"]
+    ]
+    keys = ("dice_per_image", "recall", "specificity", "auc", "false_mask_rate")
+    summary = {t: metrics.summarise(rows[t]) for t in rows}
+    return {
+        "metrics": {
+            key: {base_tag or "plain": summary[base_tag][key], tag: summary[tag][key]}
+            for key in keys
+        },
+        "dice_difference": {
+            "meaning": f"{tag} minus {base_tag or 'plain'}, same tumour images",
+            "mean": float(np.mean(difference)),
+            "ci95": metrics.bootstrap(difference, np.mean),
+        },
     }
 
 

@@ -44,6 +44,7 @@ class Config:
     nms_iou: float = 0.7  # [R]
     max_rois: int = 1  # [R] top-1; raise to union several lesions
     decision: str = "classifier"  # "either": tumour if classifier or a box says so
+    tta: int = 0  # 1: also look at the left-right flipped image and fuse the boxes
     mask_gate: float = 0.0  # draw no mask when the tumour probability is below this
 
     def to_dict(self) -> dict:
