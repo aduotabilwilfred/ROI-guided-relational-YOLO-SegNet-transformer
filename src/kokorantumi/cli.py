@@ -135,6 +135,7 @@ def main(argv: list[str] | None = None) -> None:
             "check-filter",
             "check-confound",
             "check-misses",
+            "check-boxes",
             "baseline",
         ],
     )
@@ -275,6 +276,15 @@ def main(argv: list[str] | None = None) -> None:
             json.dumps(
                 verify.where_it_fails(
                     args.data, run_dir / f"fold_{folds[0]}", folds[0], args.tag
+                ),
+                indent=2,
+            )
+        )
+    elif args.command == "check-boxes":
+        print(
+            json.dumps(
+                verify.box_quality(
+                    args.data, run_dir / f"fold_{folds[0]}", folds[0], args.device
                 ),
                 indent=2,
             )

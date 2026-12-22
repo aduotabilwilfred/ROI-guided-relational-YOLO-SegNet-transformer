@@ -216,3 +216,118 @@ def where_it_fails(data_dir: Path, run_dir: Path, fold: int, tag: str = "") -> d
             "called_tumour": float(np.mean([r["probability"] >= 0.5 for r in group])),
         }
     return result
+
+
+JITTER_LEVELS = (0.0, 0.1, 0.2, 0.3)
+PAD_LEVELS = (1.0, 1.15, 1.3)
+
+
+def _jitter(boxes: torch.Tensor, level: float, rng: np.random.Generator):
+    """Shift each box by up to `level` of its size and rescale it by about as much."""
+    if not len(boxes) or level == 0:
+        return boxes
+    w = (boxes[:, 2] - boxes[:, 0]).clamp(min=1)
+    h = (boxes[:, 3] - boxes[:, 1]).clamp(min=1)
+    noise = torch.tensor(rng.normal(0, level, (len(boxes), 4)), dtype=boxes.dtype)
+    cx = (boxes[:, 0] + boxes[:, 2]) / 2 + noise[:, 0] * w
+    cy = (boxes[:, 1] + boxes[:, 3]) / 2 + noise[:, 1] * h
+    nw, nh = w * (1 + noise[:, 2]).clamp(0.5, 2), h * (1 + noise[:, 3]).clamp(0.5, 2)
+    return torch.stack([cx - nw / 2, cy - nh / 2, cx + nw / 2, cy + nh / 2], 1)
+
+
+def _pad(boxes: torch.Tensor, scale: float):
+    cx, cy = (boxes[:, 0] + boxes[:, 2]) / 2, (boxes[:, 1] + boxes[:, 3]) / 2
+    w, h = (boxes[:, 2] - boxes[:, 0]) * scale, (boxes[:, 3] - boxes[:, 1]) * scale
+    return torch.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], 1)
+
+
+@torch.no_grad()
+def box_quality(data_dir: Path, out_dir: Path, fold: int, device: str) -> dict:
+    """Why do found tumours get a poor mask? Uses the validation images only.
+
+    For each tumour image: how well the detector's region matches the true
+    tumour, the Dice that region gives, and the Dice the same decoder gives
+    from true boxes. Also how fast Dice falls when true boxes are jittered, and
+    whether padding the detector's region helps."""
+    from torchvision import ops
+
+    from .data import Radiographs
+    from .engine import loader
+
+    state = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
+    cfg = Config.from_dict({**state["config"], "pretrained": ""})
+    model = Kokorantumi(cfg).to(device).eval()
+    model.load_state_dict(state["model"])
+    records = load_split(data_dir, fold, cfg)["val"]
+    rng = np.random.default_rng(0)
+    rows = []
+    jitter = {str(level): [] for level in JITTER_LEVELS}
+    padded = {str(scale): [] for scale in PAD_LEVELS}
+
+    def dice(result, truth):
+        return metrics.overlap((result["mask"] > 0.5).cpu().numpy(), truth)["dice"]
+
+    for batch in loader(Radiographs(records, cfg, state["sg"]), cfg):
+        images = batch["image"].to(device)
+        results = model.predict(images)
+        oracle = model.predict(images, batch["boxes"])
+        for i, result in enumerate(results):
+            truth_boxes = batch["boxes"][i]
+            if not len(truth_boxes):
+                continue
+            truth = batch["mask"][i, 0].numpy()
+            confident = result["boxes"][result["scores"] >= cfg.conf][: cfg.max_rois]
+            best = (
+                float(ops.box_iou(confident.cpu(), truth_boxes).max())
+                if len(confident)
+                else None
+            )
+            rows.append(
+                {
+                    "iou": best,
+                    "dice": dice(result, truth),
+                    "dice_true_boxes": dice(oracle[i], truth),
+                }
+            )
+            for level in JITTER_LEVELS:
+                jittered = [_jitter(truth_boxes, level, rng).to(device)] + [
+                    torch.zeros(0, 4, device=device)
+                ] * (len(images) - 1)
+                single = model.predict(images[i : i + 1], [jittered[0]])
+                jitter[str(level)].append(dice(single[0], truth))
+            for scale in PAD_LEVELS:
+                roi = _pad(confident, scale) if len(confident) else confident
+                single = model.predict(images[i : i + 1], [roi.to(device)])
+                padded[str(scale)].append(dice(single[0], truth))
+
+    def bucket(low, high):
+        chosen = [r for r in rows if r["iou"] is not None and low <= r["iou"] < high]
+        return {
+            "images": len(chosen),
+            "share": len(chosen) / len(rows),
+            "dice": float(np.mean([r["dice"] for r in chosen])) if chosen else None,
+            "dice_true_boxes": float(np.mean([r["dice_true_boxes"] for r in chosen]))
+            if chosen
+            else None,
+        }
+
+    no_box = [r for r in rows if r["iou"] is None]
+    return {
+        "part": "val",
+        "tumour_images": len(rows),
+        "no_box_found": {
+            "images": len(no_box),
+            "share": len(no_box) / len(rows),
+            "dice_true_boxes": float(np.mean([r["dice_true_boxes"] for r in no_box]))
+            if no_box
+            else None,
+        },
+        "box_overlap_with_truth": {
+            "under_0.1 (wrong place)": bucket(0, 0.1),
+            "0.1_to_0.5": bucket(0.1, 0.5),
+            "0.5_to_0.7": bucket(0.5, 0.7),
+            "0.7_or_more": bucket(0.7, 1.01),
+        },
+        "dice_by_box_jitter": {k: float(np.mean(v)) for k, v in jitter.items()},
+        "dice_by_box_padding": {k: float(np.mean(v)) for k, v in padded.items()},
+    }

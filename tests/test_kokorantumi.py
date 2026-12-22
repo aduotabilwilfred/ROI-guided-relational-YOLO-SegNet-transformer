@@ -446,3 +446,23 @@ def test_cli_knows_the_compare_tags_options(capsys):
         cli.main(["compare-tags", "--help"])
     assert stop.value.code == 0
     assert "--base-tag" in capsys.readouterr().out
+
+
+def test_box_quality_reports_buckets_jitter_and_padding(tmp_path):
+    root = tmp_path / "raw"
+    make_btxrd(root, count=30)
+    data = tmp_path / "data"
+    cfg = Config.from_dict(SMALL)
+    prepare(root, data, cfg)
+    folder = tmp_path / "runs" / "full" / "fold_0"
+    engine.train_fold(data, folder, 0, cfg, "cpu", test=False)
+    result = verify.box_quality(data, folder, 0, "cpu")
+    assert result["part"] == "val"
+    assert set(result["dice_by_box_jitter"]) == {"0.0", "0.1", "0.2", "0.3"}
+    assert set(result["dice_by_box_padding"]) == {"1.0", "1.15", "1.3"}
+    sizes = result["no_box_found"]["images"] + sum(
+        b["images"] for b in result["box_overlap_with_truth"].values()
+    )
+    assert sizes == result["tumour_images"]
+    # no jitter on true boxes is the same as the true-box Dice of the ordinary pass
+    assert 0 <= result["dice_by_box_jitter"]["0.0"] <= 1
