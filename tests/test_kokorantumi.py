@@ -514,6 +514,7 @@ def test_rescue_uses_weak_boxes_only_when_asked_and_logs_its_decision(tmp_path):
 def test_whole_image_networks_train_score_and_join_the_leaderboard(
     name, data, tmp_path, monkeypatch
 ):
+    pytest.importorskip("segmentation_models_pytorch")
     from kokorantumi import semantic
     from kokorantumi.data import load_split
 
