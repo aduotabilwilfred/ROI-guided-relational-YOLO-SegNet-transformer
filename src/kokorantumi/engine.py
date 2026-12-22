@@ -22,6 +22,7 @@ from . import metrics, osgdf
 from .config import Config
 from .data import Radiographs, collate, load_example, load_split
 from .model import MASK_SIZE, Kokorantumi, expand_boxes
+from .oversample import repeat_small
 
 
 def seed_everything(seed: int) -> None:
@@ -240,7 +241,8 @@ def train_fold(
 
     model = Kokorantumi(cfg).to(device)
     losses = Losses(model)
-    train_loader = loader(Radiographs(split["train"], cfg, sg, train=True), cfg, True)
+    shown = repeat_small(split["train"], cfg.small_repeat)
+    train_loader = loader(Radiographs(shown, cfg, sg, train=True), cfg, True)
     use_amp = device.startswith("cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     if state:

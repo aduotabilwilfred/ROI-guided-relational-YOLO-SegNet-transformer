@@ -510,6 +510,44 @@ def test_rescue_uses_weak_boxes_only_when_asked_and_logs_its_decision(tmp_path):
     assert (folder / "predictions_rescue.json").exists() == swept["decision"]["adopted"]
 
 
+def test_oversampling_repeats_only_small_training_tumours(data):
+    from collections import Counter
+
+    from kokorantumi import oversample
+
+    train = load_split(data, 0, Config(**SMALL))["train"]
+    assert oversample.repeat_small(train, 1) is train
+    counts = Counter(r["image_path"] for r in oversample.repeat_small(train, 3))
+    assert set(counts) == {r["image_path"] for r in train}  # nothing lost or added
+    tumours = [r for r in train if r["has_tumour"]]
+    repeated = [r for r in train if counts[r["image_path"]] == 3]
+    assert len(repeated) == len(tumours) // 3
+    assert all(r["has_tumour"] for r in repeated)
+    assert set(counts.values()) == {1, 3}
+    shares = oversample._shares(train)
+    small = {Path(r["image_path"]).name for r in repeated}
+    assert max(shares[n] for n in small) <= min(
+        s for n, s in shares.items() if n not in small
+    )
+
+
+def test_oversampling_is_judged_without_the_test_images(data, tmp_path, monkeypatch):
+    from kokorantumi import oversample
+
+    pairs = (("full", "oversample"), ("full_seed43", "oversample_seed43"))
+    for name in [n for pair in pairs for n in pair]:
+        cfg = Config.from_dict({**SMALL, **ABLATIONS[name]})
+        folder = tmp_path / name / "fold_0"
+        engine.train_fold(data, folder, 0, cfg, "cpu", test=False)
+        assert not (folder / "predictions.json").exists()
+    monkeypatch.setattr(oversample, "MAX_FALSE_MASKS", 1.0)  # barely trained models
+    result = oversample.judge(data, tmp_path, 0, "cpu", grid=(0.001, 0.5))
+    assert result["part"] == "val" and len(result["runs"]) == 4
+    assert len(result["dice_gain_by_seed"]) == 2
+    assert result["adopted"] == (result["dice_gain"]["ci95"][0] > 0)
+    assert not list(tmp_path.rglob("predictions*.json"))
+
+
 @pytest.mark.parametrize("name", ["unet_resnet34", "segformer_b0"])
 def test_whole_image_networks_train_score_and_join_the_leaderboard(
     name, data, tmp_path, monkeypatch

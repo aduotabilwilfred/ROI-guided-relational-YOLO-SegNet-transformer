@@ -37,6 +37,7 @@ class Config:
     mask_weight: float = 1.0  # [R]
     cls_weight: float = 0.5  # [R]
     mosaic_prob: float = 0.0  # detector stage only: 4 images in one, then a crop
+    small_repeat: int = 1  # times each small-tumour training image is shown
     workers: int = 2
 
     # inference

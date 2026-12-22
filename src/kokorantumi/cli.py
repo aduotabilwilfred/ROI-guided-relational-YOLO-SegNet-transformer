@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from . import engine, fheo, rescue, verify
+from . import engine, fheo, oversample, rescue, verify
 from .config import Config
 from .data import HOLDOUT, prepare
 
@@ -30,6 +30,10 @@ ABLATIONS = {
     "context_3.0": {"context_scale": 3.0},
     "ring": {"ring": True},
     "three_rois": {"max_rois": 3},
+    # small-tumour training images shown three times; second seeds of both
+    "oversample": {"small_repeat": 3},
+    "full_seed43": {"seed": 43},
+    "oversample_seed43": {"small_repeat": 3, "seed": 43},
 }
 
 
@@ -141,6 +145,7 @@ def main(argv: list[str] | None = None) -> None:
             "check-boxes",
             "check-rescue",
             "tune-rescue",
+            "judge-oversample",
             "baseline",
         ],
     )
@@ -179,6 +184,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--iterations", type=int, default=50)
     parser.add_argument("--proxy-epochs", type=int, default=8)
     parser.add_argument("--final-epochs", type=int, default=20)
+    parser.add_argument(
+        "--no-test", action="store_true", help="train: leave the test images alone"
+    )
     args = parser.parse_args(argv)
     cfg = build_config(args)
 
@@ -200,7 +208,12 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "train":
         for fold in folds:
             result = engine.train_fold(
-                args.data, run_dir / f"fold_{fold}", fold, cfg, args.device
+                args.data,
+                run_dir / f"fold_{fold}",
+                fold,
+                cfg,
+                args.device,
+                test=not args.no_test,
             )
             print(json.dumps(result, indent=2))
     elif args.command == "test":
@@ -340,6 +353,9 @@ def main(argv: list[str] | None = None) -> None:
                 args.out, args.variant, folds[0], "_rescue"
             )
             print(json.dumps(comparison, indent=2))
+    elif args.command == "judge-oversample":
+        result = oversample.judge(args.data, args.out, folds[0], args.device)
+        print(json.dumps(result, indent=2))
     elif args.command == "check-confound":
         print(json.dumps(verify.source_confound(args.data, cfg), indent=2))
 
