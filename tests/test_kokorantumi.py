@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import random
+from pathlib import Path
 from types import SimpleNamespace
 
 import cv2
@@ -466,3 +467,40 @@ def test_box_quality_reports_buckets_jitter_and_padding(tmp_path):
     assert sizes == result["tumour_images"]
     # no jitter on true boxes is the same as the true-box Dice of the ordinary pass
     assert 0 <= result["dice_by_box_jitter"]["0.0"] <= 1
+
+
+@pytest.mark.parametrize("name", ["unet_resnet34", "segformer_b0"])
+def test_whole_image_networks_train_score_and_join_the_leaderboard(
+    name, data, tmp_path, monkeypatch
+):
+    from kokorantumi import semantic
+    from kokorantumi.data import load_split
+
+    monkeypatch.setenv("KOKORANTUMI_NO_PRETRAINED", "1")
+    cfg = Config.from_dict(SMALL)
+    args = SimpleNamespace(variant=name, device="cpu", semantic_epochs=2)
+    folder = tmp_path / "runs" / name / "fold_0"
+    semantic.train(data, folder, 0, cfg, args)
+    assert (folder / "best.pt").exists() and (folder / "last.pt").exists()
+    semantic.train(data, folder, 0, cfg, args)  # a finished run is not redone
+    result = semantic.score(data, folder, 0, cfg, args)
+    assert result["settings"]["min_area"] in semantic.MIN_AREAS
+    rows = json.loads((folder / "predictions.json").read_text())
+    ours = [Path(r["image_path"]).name for r in load_split(data, 0, cfg)["test"]]
+    assert [r["name"] for r in rows] == ours  # same images, same order as our model
+    assert all(0.0 <= r["dice"] <= 1.0 and 0.0 <= r["probability"] <= 1.0 for r in rows)
+    full = tmp_path / "runs" / "full" / "fold_0"
+    full.mkdir(parents=True)
+    (full / "predictions.json").write_text(json.dumps(rows))
+    (full / "filter.json").write_text("null")
+    board = engine.leaderboard(tmp_path / "runs", ["full", name], [0])
+    assert [m["model"] for m in board["models"]] == ["full", name]
+    assert board["models"][1]["dice_minus_full"] == pytest.approx(0.0)
+
+
+def test_other_yolo_models_are_accepted_variants():
+    from kokorantumi import baseline, cli
+
+    assert cli._variant_name("yolo11s_seg") == "yolo11s_seg"
+    assert baseline.YOLO_WEIGHTS["yolo11s_seg"] == "yolo11s-seg.pt"
+    assert baseline.folder_name(0, "yolo11s_seg") == "yolo11s_seg"

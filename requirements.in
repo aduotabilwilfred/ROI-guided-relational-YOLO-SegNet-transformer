@@ -13,3 +13,4 @@ pytest
 # Notebook environment
 jupyterlab
 ipykernel
+segmentation-models-pytorch

@@ -34,7 +34,9 @@ ABLATIONS = {
 
 
 def _variant_name(name: str) -> str:
-    if name in ABLATIONS or name.startswith("yolov8s_seg"):
+    if name in ABLATIONS or name.startswith(("yolov8s_seg", "yolo11s_seg")):
+        return name
+    if name in ("unet_resnet34", "segformer_b0"):
         return name
     raise argparse.ArgumentTypeError(f"unknown variant {name!r}")
 
@@ -125,6 +127,7 @@ def main(argv: list[str] | None = None) -> None:
             "test",
             "pool",
             "summary",
+            "leaderboard",
             "compare-tags",
             "compare",
             "choose-conf",
@@ -164,6 +167,10 @@ def main(argv: list[str] | None = None) -> None:
         help="baseline training size (default: image_size)",
     )
     parser.add_argument("--baseline-epochs", type=int, default=150)
+    parser.add_argument("--semantic-epochs", type=int, default=60)
+    parser.add_argument(
+        "--models", default="full", help="leaderboard: comma-separated variants"
+    )
     parser.add_argument("--base", default="full", help="compare: what to compare with")
     parser.add_argument("--tag", default="", help="compare the _tuned results")
     parser.add_argument("--population", type=int, default=20)
@@ -251,9 +258,25 @@ def main(argv: list[str] | None = None) -> None:
         )
     elif args.command == "compare":
         result = engine.compare(
-            args.out, args.variant, cfg.n_folds, base=args.base, tag=args.tag
+            args.out,
+            args.variant,
+            folds if args.fold == "holdout" else cfg.n_folds,
+            base=args.base,
+            tag=args.tag,
         )
         print(json.dumps(result, indent=2))
+    elif args.command == "leaderboard":
+        print(
+            json.dumps(
+                engine.leaderboard(
+                    args.out,
+                    args.models.split(","),
+                    folds if args.fold == "holdout" else cfg.n_folds,
+                    base=args.base,
+                ),
+                indent=2,
+            )
+        )
     elif args.command == "budget":
         print(json.dumps(verify.budget(cfg), indent=2))
     elif args.command == "paper-numbers":
@@ -263,13 +286,26 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "check-filter":
         print(json.dumps(verify.filter_table(args.data, cfg), indent=2))
     elif args.command == "baseline":
-        from . import baseline
+        from . import baseline, semantic
 
+        variant = baseline.NAME if args.variant == "full" else args.variant
+        module = semantic if variant in semantic.MODELS else baseline
         for fold in folds:
-            folder = args.out / baseline.folder_name(args.imgsz) / f"fold_{fold}"
-            baseline.train(args.data, folder, fold, cfg, args)
+            folder = (
+                args.out
+                / (
+                    variant
+                    if module is semantic
+                    else baseline.folder_name(args.imgsz, variant)
+                )
+                / f"fold_{fold}"
+            )
+            if module is semantic:
+                module.train(args.data, folder, fold, cfg, args)
+            else:
+                module.train(args.data, folder, fold, cfg, args, variant)
             print(
-                json.dumps(baseline.score(args.data, folder, fold, cfg, args), indent=2)
+                json.dumps(module.score(args.data, folder, fold, cfg, args), indent=2)
             )
     elif args.command == "check-misses":
         print(

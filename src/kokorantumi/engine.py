@@ -501,6 +501,25 @@ def summary(out_dir: Path, variant: str, folds, tag: str = "") -> dict:
     }
 
 
+def leaderboard(out_dir: Path, models: list[str], folds, base: str = "full") -> dict:
+    """One line per model on the same test images: Dice and the detection
+    measures, with the paired Dice difference from `base` and its interval."""
+    table = []
+    for name in models:
+        entry = summary(out_dir, name, folds)
+        row = {
+            "model": name,
+            **{k: entry["pooled"][k] for k in (*SUMMARY_KEYS, "false_mask_rate")},
+            "dice_ci95": entry["pooled"]["dice_ci95"],
+        }
+        if name != base:
+            paired = compare(out_dir, name, folds, base=base)
+            row[f"dice_minus_{base}"] = paired["dice_difference"]["mean"]
+            row["difference_ci95"] = paired["dice_difference"]["ci95"]
+        table.append(row)
+    return {"base": base, "models": table}
+
+
 def compare_tags(
     out_dir: Path, variant: str, fold: int, tag: str, base_tag: str = ""
 ) -> dict:
@@ -535,12 +554,12 @@ def compare_tags(
 
 
 def compare(
-    out_dir: Path, variant: str, folds: int, base: str = "full", tag: str = ""
+    out_dir: Path, variant: str, folds, base: str = "full", tag: str = ""
 ) -> dict:
     """`variant` against `base` on the test images of every fold both finished."""
     done = [
         fold
-        for fold in range(folds)
+        for fold in (range(folds) if isinstance(folds, int) else folds)
         if all(
             (out_dir / name / f"fold_{fold}" / f"predictions{tag}.json").exists()
             for name in (base, variant)

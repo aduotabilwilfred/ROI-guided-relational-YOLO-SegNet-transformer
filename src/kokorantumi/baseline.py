@@ -21,11 +21,12 @@ from .config import Config
 from .data import Letterbox, load_example, load_split, targets
 
 NAME = "yolov8s_seg"
+YOLO_WEIGHTS = {"yolov8s_seg": "yolov8s-seg.pt", "yolo11s_seg": "yolo11s-seg.pt"}
 
 
-def folder_name(imgsz: int = 0) -> str:
+def folder_name(imgsz: int = 0, variant: str = NAME) -> str:
     """The default size keeps the plain name; others say their size."""
-    return f"{NAME}_{imgsz}" if imgsz else NAME
+    return f"{variant}_{imgsz}" if imgsz else variant
 
 
 def build_dataset(data_dir: Path, fold: int, cfg: Config, folder: Path) -> Path:
@@ -51,7 +52,9 @@ def build_dataset(data_dir: Path, fold: int, cfg: Config, folder: Path) -> Path:
     return folder / "dataset.yaml"
 
 
-def train(data_dir: Path, out_dir: Path, fold: int, cfg: Config, args) -> Path:
+def train(
+    data_dir: Path, out_dir: Path, fold: int, cfg: Config, args, variant: str = NAME
+) -> Path:
     from ultralytics import YOLO
 
     description = build_dataset(data_dir, fold, cfg, out_dir / "dataset")
@@ -63,7 +66,7 @@ def train(data_dir: Path, out_dir: Path, fold: int, cfg: Config, args) -> Path:
             return best
         YOLO(str(last)).train(resume=True)
         return best
-    YOLO("yolov8s-seg.pt").train(
+    YOLO(YOLO_WEIGHTS[variant]).train(
         data=str(description),
         epochs=args.baseline_epochs,
         imgsz=args.imgsz or cfg.image_size,
