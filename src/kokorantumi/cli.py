@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from . import engine, fheo, verify
+from . import engine, fheo, rescue, verify
 from .config import Config
 from .data import HOLDOUT, prepare
 
@@ -139,6 +139,8 @@ def main(argv: list[str] | None = None) -> None:
             "check-confound",
             "check-misses",
             "check-boxes",
+            "check-rescue",
+            "tune-rescue",
             "baseline",
         ],
     )
@@ -325,6 +327,19 @@ def main(argv: list[str] | None = None) -> None:
                 indent=2,
             )
         )
+    elif args.command == "check-rescue":
+        folder = run_dir / f"fold_{folds[0]}"
+        result = rescue.diagnose(args.data, folder, folds[0], args.device)
+        print(json.dumps(result, indent=2))
+    elif args.command == "tune-rescue":
+        folder = run_dir / f"fold_{folds[0]}"
+        result = rescue.tune(args.data, folder, folds[0], args.device)
+        print(json.dumps(result, indent=2))
+        if result["decision"]["adopted"]:
+            comparison = engine.compare_tags(
+                args.out, args.variant, folds[0], "_rescue"
+            )
+            print(json.dumps(comparison, indent=2))
     elif args.command == "check-confound":
         print(json.dumps(verify.source_confound(args.data, cfg), indent=2))
 

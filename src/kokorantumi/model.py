@@ -287,22 +287,27 @@ class Kokorantumi(nn.Module):
             flipped_probability = logits_flip.sigmoid()
         results = []
         for i, (boxes, scores) in enumerate(found):
-            confident = boxes[scores >= self.cfg.conf]
-            rois = (
-                confident[: self.cfg.max_rois]
-                if oracle_boxes is None
-                else oracle_boxes[i].to(images.device)
-            )
-            if len(rois):
-                index = torch.full((len(rois),), i, device=images.device)
-                mask = self.paste(self.decoder(features, rois, index), rois)
-            else:
-                mask = images.new_zeros(images.shape[-2:])
             probability = float(logits[i].sigmoid())
             if flipped_probability is not None:
                 probability = (probability + float(flipped_probability[i])) / 2
             if self.cfg.decision == "either" and len(scores):
                 probability = max(probability, float(scores.max()))
+            rois = boxes[scores >= self.cfg.conf][: self.cfg.max_rois]
+            if (
+                oracle_boxes is None
+                and not len(rois)
+                and probability >= self.cfg.rescue_prob
+            ):
+                # The classifier says tumour but no box clears the confidence
+                # bar: use the best weaker candidates instead of nothing.
+                rois = boxes[scores >= self.cfg.rescue_min][: self.cfg.rescue_k]
+            if oracle_boxes is not None:
+                rois = oracle_boxes[i].to(images.device)
+            if len(rois):
+                index = torch.full((len(rois),), i, device=images.device)
+                mask = self.paste(self.decoder(features, rois, index), rois)
+            else:
+                mask = images.new_zeros(images.shape[-2:])
             if probability < self.cfg.mask_gate:
                 mask = torch.zeros_like(mask)
             results.append(

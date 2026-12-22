@@ -46,6 +46,9 @@ class Config:
     decision: str = "classifier"  # "either": tumour if classifier or a box says so
     tta: int = 0  # 1: also look at the left-right flipped image and fuse the boxes
     mask_gate: float = 0.0  # draw no mask when the tumour probability is below this
+    rescue_prob: float = 2.0  # no box above conf: still use the best weaker boxes
+    rescue_min: float = 0.001  # ...when the tumour probability is at least this
+    rescue_k: int = 1  # ...taking at most this many boxes, scores >= rescue_min
 
     def to_dict(self) -> dict:
         return asdict(self)

@@ -469,6 +469,47 @@ def test_box_quality_reports_buckets_jitter_and_padding(tmp_path):
     assert 0 <= result["dice_by_box_jitter"]["0.0"] <= 1
 
 
+def test_rescue_uses_weak_boxes_only_when_asked_and_logs_its_decision(tmp_path):
+    import torch
+
+    from kokorantumi import rescue
+    from kokorantumi.model import Kokorantumi
+
+    root = tmp_path / "raw"
+    make_btxrd(root, count=30)
+    data = tmp_path / "data"
+    cfg = Config.from_dict(SMALL)
+    prepare(root, data, cfg)
+    folder = tmp_path / "runs" / "full" / "fold_0"
+    engine.train_fold(data, folder, 0, cfg, "cpu", test=False)
+    state = torch.load(folder / "best.pt", map_location="cpu", weights_only=False)
+
+    def masks(**settings):
+        config = Config.from_dict(
+            {**state["config"], "pretrained": "", "conf": 0.99, **settings}
+        )
+        model = Kokorantumi(config).eval()
+        model.load_state_dict(state["model"])
+        images = torch.rand(2, 3, config.image_size, config.image_size)
+        return [r["mask"] for r in model.predict(images)]
+
+    off = masks()  # no box clears 0.99, rescue off: nothing is drawn
+    on = masks(rescue_prob=0.0, rescue_min=0.0)
+    assert all(float(m.sum()) == 0 for m in off)
+    assert all(float(m.sum()) > 0 for m in on)
+    held = masks(rescue_prob=1.0)  # classifier never reaches 1.0: still off
+    assert all(float(m.sum()) == 0 for m in held)
+
+    found = rescue.diagnose(data, folder, 0, "cpu")
+    assert (folder / "rescue_diagnostic.json").exists()
+    assert found["part"] == "val" and found["no_box_images"] <= found["tumour_images"]
+    swept = rescue.tune(data, folder, 0, "cpu")
+    assert (folder / "rescue_sweep_rescue.json").exists()
+    assert "adopted" in swept["decision"] and swept["plain"]["score"] >= 0
+    # the test images are scored only when the validation rule adopts the change
+    assert (folder / "predictions_rescue.json").exists() == swept["decision"]["adopted"]
+
+
 @pytest.mark.parametrize("name", ["unet_resnet34", "segformer_b0"])
 def test_whole_image_networks_train_score_and_join_the_leaderboard(
     name, data, tmp_path, monkeypatch
