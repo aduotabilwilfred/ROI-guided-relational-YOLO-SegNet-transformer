@@ -68,12 +68,12 @@ def _measure(rows: list[dict], shares: dict[str, float]) -> dict:
     }
 
 
-def _at_limit(data_dir: Path, folder: Path, fold: int, device: str, grid) -> tuple:
+def _at_limit(data_dir: Path, weights: Path, fold: int, device: str, grid) -> tuple:
     """Validation rows at the cut-off with the best Dice inside the limit."""
     from .engine import evaluate
     from .model import Kokorantumi
 
-    state = torch.load(folder / "best.pt", map_location="cpu", weights_only=False)
+    state = torch.load(weights, map_location="cpu", weights_only=False)
     cfg = Config.from_dict({**state["config"], "pretrained": ""})
     model = Kokorantumi(cfg).to(device)
     model.load_state_dict(state["model"])
@@ -91,7 +91,7 @@ def _at_limit(data_dir: Path, folder: Path, fold: int, device: str, grid) -> tup
         if best is None or found["dice_on_tumours"] > best[0]["dice_on_tumours"]:
             best = (found, rows)
     if best is None:
-        raise SystemExit(f"{folder}: no cut-off keeps enough normal images clean")
+        raise SystemExit(f"{weights}: no cut-off keeps enough normal images clean")
     return best
 
 
@@ -102,16 +102,19 @@ def judge(
     device: str,
     pairs=(("full", "oversample"), ("full_seed43", "oversample_seed43")),
     grid=CONF_GRID,
+    save_as: str = "oversample_result.json",
 ) -> dict:
-    """Validation images only. Each pair is (plain, changed) with one seed.
+    """Validation images only. Each pair is (plain, changed) with one seed; a
+    name is a run, or run/weights-file for weights other than best.pt.
     Adopt the change only if the Dice gain, averaged over the seeds for each
     tumour image, has a 95% interval above zero."""
     runs, gains, by_seed = {}, [], {}
     for plain, changed in pairs:
         rows = {}
         for name in (plain, changed):
-            folder = out_dir / name / f"fold_{fold}"
-            runs[name], rows[name] = _at_limit(data_dir, folder, fold, device, grid)
+            run, _, file = name.partition("/")
+            weights = out_dir / run / f"fold_{fold}" / (file or "best.pt")
+            runs[name], rows[name] = _at_limit(data_dir, weights, fold, device, grid)
         if [r["name"] for r in rows[plain]] != [r["name"] for r in rows[changed]]:
             raise SystemExit("the runs were scored on different images")
         gain = [
@@ -131,5 +134,5 @@ def judge(
         "dice_gain": {"mean": float(np.mean(average)), "ci95": interval},
         "adopted": bool(interval[0] > 0),
     }
-    (out_dir / "oversample_result.json").write_text(json.dumps(result, indent=2))
+    (out_dir / save_as).write_text(json.dumps(result, indent=2))
     return result

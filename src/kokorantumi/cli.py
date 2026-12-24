@@ -34,6 +34,9 @@ ABLATIONS = {
     "oversample": {"small_repeat": 3},
     "full_seed43": {"seed": 43},
     "oversample_seed43": {"small_repeat": 3, "seed": 43},
+    # averaged weights; each run also keeps its ordinary best model to compare with
+    "ema_seed44": {"ema": 0.998, "seed": 44},
+    "ema_seed45": {"ema": 0.998, "seed": 45},
 }
 
 
@@ -146,6 +149,7 @@ def main(argv: list[str] | None = None) -> None:
             "check-rescue",
             "tune-rescue",
             "judge-oversample",
+            "judge-ema",
             "baseline",
         ],
     )
@@ -355,6 +359,12 @@ def main(argv: list[str] | None = None) -> None:
             print(json.dumps(comparison, indent=2))
     elif args.command == "judge-oversample":
         result = oversample.judge(args.data, args.out, folds[0], args.device)
+        print(json.dumps(result, indent=2))
+    elif args.command == "judge-ema":
+        pairs = [(f"{n}/best_raw.pt", n) for n in ("ema_seed44", "ema_seed45")]
+        result = oversample.judge(
+            args.data, args.out, folds[0], args.device, pairs, save_as="ema_result.json"
+        )
         print(json.dumps(result, indent=2))
     elif args.command == "check-confound":
         print(json.dumps(verify.source_confound(args.data, cfg), indent=2))

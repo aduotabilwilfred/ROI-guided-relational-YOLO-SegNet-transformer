@@ -510,6 +510,66 @@ def test_rescue_uses_weak_boxes_only_when_asked_and_logs_its_decision(tmp_path):
     assert (folder / "predictions_rescue.json").exists() == swept["decision"]["adopted"]
 
 
+def test_weight_average_is_the_running_mean_and_starts_close_to_the_model():
+    from kokorantumi.ema import WeightAverage
+
+    model = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.BatchNorm1d(2))
+    average = WeightAverage(model, 0.998)
+    expected = model[0].weight.detach().clone()
+    for step in range(1, 6):
+        with torch.no_grad():
+            model[0].weight += 1.0
+            model[1].num_batches_tracked += 1
+        average.update(model)
+        decay = min(0.998, (1 + step) / (10 + step))
+        expected = decay * expected + (1 - decay) * model[0].weight.detach()
+    assert torch.allclose(average.model[0].weight, expected)
+    assert int(average.model[1].num_batches_tracked) == 5
+    assert not average.model[0].weight.requires_grad and model[0].weight.requires_grad
+    again = WeightAverage(model, 0.998, average.state())
+    assert torch.equal(again.model[0].weight, average.model[0].weight)
+    assert again.updates == 5
+
+
+def test_averaging_does_not_change_training_resumes_and_is_judged(
+    data, tmp_path, monkeypatch
+):
+    from kokorantumi import oversample
+
+    monkeypatch.setattr(oversample, "MAX_FALSE_MASKS", 1.0)
+    plain = Config.from_dict(SMALL)
+    engine.train_fold(data, tmp_path / "plain" / "fold_0", 0, plain, "cpu", test=False)
+    cfg = Config.from_dict({**SMALL, "ema": 0.998})
+    folder = tmp_path / "ema" / "fold_0"
+    engine.train_fold(data, folder, 0, cfg, "cpu", test=False)
+
+    def load(path):
+        return torch.load(path, map_location="cpu", weights_only=False)
+
+    raw, average = load(folder / "best_raw.pt"), load(folder / "best.pt")
+    same = load(tmp_path / "plain" / "fold_0" / "best.pt")["model"]
+    assert all(torch.equal(raw["model"][k], same[k]) for k in same)
+    assert any(not torch.equal(raw["model"][k], average["model"][k]) for k in same)
+    line = json.loads((folder / "log.jsonl").read_text().splitlines()[-1])
+    assert line["stage"] == "joint" and "val_dice_raw" in line
+
+    # a stopped run picks the average up again: pretend one more epoch is due
+    last = load(folder / "last.pt")
+    assert last["average"]["updates"] > 0
+    last["config"]["epochs"] = 2
+    torch.save(last, folder / "last.pt")
+    more = Config.from_dict({**cfg.to_dict(), "epochs": 2})
+    engine.train_fold(data, folder, 0, more, "cpu", test=False)
+    assert (
+        load(folder / "last.pt")["average"]["updates"]
+        == 2 * (last["average"]["updates"])
+    )
+    result = oversample.judge(
+        data, tmp_path, 0, "cpu", [("ema/best_raw.pt", "ema")], (0.001,), "ema.json"
+    )
+    assert (tmp_path / "ema.json").exists() and len(result["runs"]) == 2
+
+
 def test_oversampling_repeats_only_small_training_tumours(data):
     from collections import Counter
 

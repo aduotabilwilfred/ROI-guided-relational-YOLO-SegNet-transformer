@@ -21,6 +21,7 @@ from utils.losses import dice_loss
 from . import metrics, osgdf
 from .config import Config
 from .data import Radiographs, collate, load_example, load_split
+from .ema import WeightAverage
 from .model import MASK_SIZE, Kokorantumi, expand_boxes
 from .oversample import repeat_small
 
@@ -249,18 +250,23 @@ def train_fold(
         model.load_state_dict(state["model"])
 
     best = state["best"] if state else -1.0
+    best_raw = state.get("best_raw", -1.0) if state else -1.0  # used with cfg.ema only
     stages = (("detector", cfg.det_epochs), ("joint", cfg.epochs))
     for number, (stage, epochs) in enumerate(stages):
         if state and number < state["stage"]:
             continue
         train_loader.dataset.mosaic = cfg.mosaic_prob if stage == "detector" else 0.0
         optimiser, schedule = optimiser_for(model, cfg, epochs, len(train_loader))
-        start = 0
+        start, averaged = 0, None
         if state and number == state["stage"]:
             start = state["epoch"] + 1
+            averaged = state.get("average")
             optimiser.load_state_dict(state["optimiser"])
             schedule.load_state_dict(state["schedule"])
             scaler.load_state_dict(state["scaler"])
+        average = None
+        if stage == "joint" and cfg.ema:
+            average = WeightAverage(model, cfg.ema, averaged)
         for epoch in range(start, epochs):
             model.train()
             began, sums = time.time(), {}
@@ -276,6 +282,8 @@ def train_fold(
                 scaler.step(optimiser)
                 scaler.update()
                 schedule.step()
+                if average:
+                    average.update(model)
                 for key, value in parts.items():
                     sums[key] = sums.get(key, 0.0) + value / len(train_loader)
             line = {
@@ -289,10 +297,31 @@ def train_fold(
                     model, split["val"], cfg, sg, device, with_hd95=False
                 )
                 line["val_dice"] = metrics.summarise(rows)["dice_per_image"]
+                judged = model
+                if average:
+                    # best_raw.pt is what training without averaging would give;
+                    # best.pt holds the averaged weights
+                    line["val_dice_raw"] = line["val_dice"]
+                    if line["val_dice_raw"] > best_raw:
+                        best_raw = line["val_dice_raw"]
+                        save_state(
+                            out_dir / "best_raw.pt",
+                            model=model.state_dict(),
+                            sg=sg,
+                            config=cfg.to_dict(),
+                        )
+                    judged = average.model
+                    rows, _ = evaluate(
+                        judged, split["val"], cfg, sg, device, with_hd95=False
+                    )
+                    line["val_dice"] = metrics.summarise(rows)["dice_per_image"]
                 if line["val_dice"] > best:
                     best = line["val_dice"]
                     save_state(
-                        best_path, model=model.state_dict(), sg=sg, config=cfg.to_dict()
+                        best_path,
+                        model=judged.state_dict(),
+                        sg=sg,
+                        config=cfg.to_dict(),
                     )
             print(json.dumps(line), flush=True)
             with (out_dir / "log.jsonl").open("a") as handle:
@@ -305,6 +334,8 @@ def train_fold(
                 stage=number,
                 epoch=epoch,
                 best=best,
+                best_raw=best_raw,
+                average=average.state() if average else None,
                 optimiser=optimiser.state_dict(),
                 schedule=schedule.state_dict(),
                 scaler=scaler.state_dict(),
