@@ -330,6 +330,40 @@ def test_baseline_writes_rows_that_compare_can_read(data, tmp_path):
     assert compared["dice_difference"]["mean"] == pytest.approx(0.0)
 
 
+def test_final_settings_come_from_validation_and_the_test_runs_once(
+    data, tmp_path, monkeypatch
+):
+    from kokorantumi import baseline, final, oversample
+
+    monkeypatch.setattr(oversample, "MAX_FALSE_MASKS", 1.0)  # barely trained models
+    runs = tmp_path / "runs"
+    cfg = Config.from_dict(SMALL)
+    args = SimpleNamespace(baseline_epochs=1, imgsz=128, device="cpu")
+    with pytest.raises(SystemExit):  # nothing settled yet, so no test
+        final.test(data, runs, 0, cfg, args)
+    for name in final.OURS:
+        ours = Config.from_dict({**SMALL, "ema": 0.998})
+        engine.train_fold(data, runs / name / "fold_0", 0, ours, "cpu", test=False)
+    (runs / "ema_result.json").write_text(
+        json.dumps({"runs": {n: {"conf": 0.001} for n in final.OURS}})
+    )
+    for name in final.YOLO:
+        baseline.train(data, runs / name / "fold_0", 0, cfg, args, name)
+    settled = final.settle(data, runs, 0, cfg, args, grid=(0.001, 0.01))
+    assert set(settled["confidence"]) == {*final.OURS, *final.YOLO}
+    assert settled["confidence"][final.OURS[0]] == 0.001
+    assert not list(runs.rglob("predictions*.json"))
+    result = final.test(data, runs, 0, cfg, args)
+    assert set(result["models"]) == {*final.OURS, *final.YOLO}
+    each = [result["models"][n]["dice"] for n in final.OURS]
+    assert result["ours"]["dice"] == pytest.approx(sum(each) / 2)
+    difference = result["ours"]["dice"] - result["yolov8s_seg"]["dice"]
+    assert result["dice_difference"]["mean"] == pytest.approx(difference)
+    assert list((runs / "examples").glob("*.png"))
+    monkeypatch.setattr(final, "_rows", None)  # a second call must not test again
+    assert final.test(data, runs, 0, cfg, args) == json.loads(json.dumps(result))
+
+
 def test_larger_sizes_are_variants_and_baseline_folders_say_their_size():
     from kokorantumi import baseline
 

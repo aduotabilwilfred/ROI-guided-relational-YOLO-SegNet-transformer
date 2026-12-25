@@ -8,7 +8,7 @@ from pathlib import Path
 
 import torch
 
-from . import engine, fheo, oversample, rescue, verify
+from . import engine, fheo, final, oversample, rescue, verify
 from .config import Config
 from .data import HOLDOUT, prepare
 
@@ -150,6 +150,8 @@ def main(argv: list[str] | None = None) -> None:
             "tune-rescue",
             "judge-oversample",
             "judge-ema",
+            "final-settings",
+            "final-test",
             "baseline",
         ],
     )
@@ -323,6 +325,8 @@ def main(argv: list[str] | None = None) -> None:
                 module.train(args.data, folder, fold, cfg, args)
             else:
                 module.train(args.data, folder, fold, cfg, args, variant)
+            if args.no_test:
+                continue
             print(
                 json.dumps(module.score(args.data, folder, fold, cfg, args), indent=2)
             )
@@ -365,6 +369,12 @@ def main(argv: list[str] | None = None) -> None:
         result = oversample.judge(
             args.data, args.out, folds[0], args.device, pairs, save_as="ema_result.json"
         )
+        print(json.dumps(result, indent=2))
+    elif args.command == "final-settings":
+        result = final.settle(args.data, args.out, folds[0], cfg, args)
+        print(json.dumps(result, indent=2))
+    elif args.command == "final-test":
+        result = final.test(args.data, args.out, folds[0], cfg, args)
         print(json.dumps(result, indent=2))
     elif args.command == "check-confound":
         print(json.dumps(verify.source_confound(args.data, cfg), indent=2))

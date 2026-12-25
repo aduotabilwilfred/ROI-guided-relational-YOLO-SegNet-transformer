@@ -66,7 +66,8 @@ def train(
             return best
         YOLO(str(last)).train(resume=True)
         return best
-    YOLO(YOLO_WEIGHTS[variant]).train(
+    start = next(w for name, w in YOLO_WEIGHTS.items() if variant.startswith(name))
+    YOLO(start).train(
         data=str(description),
         epochs=args.baseline_epochs,
         imgsz=args.imgsz or cfg.image_size,
@@ -89,15 +90,19 @@ def _mask(polygons, size: int) -> np.ndarray:
     return mask
 
 
-def score(data_dir: Path, out_dir: Path, fold: int, cfg: Config, args) -> dict:
-    """Test the best weights; write rows in the format `compare` reads."""
+def rows_at(
+    data_dir: Path, out_dir: Path, fold: int, cfg: Config, args, part: str, grid
+) -> tuple[dict, list]:
+    """One pass over the images, then rows for every confidence in `grid`:
+    {(conf, tag): rows}, tag "" for the top-1 box like ours, "_all" for every
+    confident box. Also the detections, which do not depend on the confidence."""
     from ultralytics import YOLO
 
     model = YOLO(str(out_dir / "train" / "weights" / "best.pt"))
     size = cfg.image_size
-    variants = {"": [], "_all": []}  # top-1 box like ours; every confident box
+    variants = {(conf, tag): [] for conf in grid for tag in ("", "_all")}
     detections = []
-    for record in load_split(data_dir, fold, cfg)["test"]:
+    for record in load_split(data_dir, fold, cfg)[part]:
         _, truth_polygons = load_example(record, size)
         truth, boxes = targets(truth_polygons, size)
         height, width = cv2.imread(record["image_path"], 0).shape
@@ -114,7 +119,6 @@ def score(data_dir: Path, out_dir: Path, fold: int, cfg: Config, args) -> dict:
         order = np.argsort(-scores)
         polygons = result.masks.xyn if result.masks is not None else []
         shapes = [np.array(letterbox.apply_points(polygons[k].tolist())) for k in order]
-        confident = [k for k, s in enumerate(scores[order]) if s >= cfg.conf]
         corners = (
             np.array(
                 [
@@ -126,9 +130,12 @@ def score(data_dir: Path, out_dir: Path, fold: int, cfg: Config, args) -> dict:
             else np.zeros((0, 4))
         )
         detections.append({"boxes": corners, "scores": scores[order], "truth": boxes})
-        for tag, keep in (("", confident[: cfg.max_rois]), ("_all", confident)):
+        for (conf, tag), rows in variants.items():
+            keep = [k for k, s in enumerate(scores[order]) if s >= conf]
+            if not tag:
+                keep = keep[: cfg.max_rois]
             predicted = _mask([shapes[k] for k in keep if len(shapes[k]) > 2], size)
-            variants[tag].append(
+            rows.append(
                 {
                     "name": Path(record["image_path"]).name,
                     "has_tumour": bool(len(boxes)),
@@ -137,10 +144,17 @@ def score(data_dir: Path, out_dir: Path, fold: int, cfg: Config, args) -> dict:
                     "hd95": metrics.hd95(predicted, truth),
                 }
             )
-    out_dir.mkdir(parents=True, exist_ok=True)
+    return variants, detections
+
+
+def score(data_dir: Path, out_dir: Path, fold: int, cfg: Config, args) -> dict:
+    """Test the best weights; write rows in the format `compare` reads."""
+    variants, detections = rows_at(
+        data_dir, out_dir, fold, cfg, args, "test", (cfg.conf,)
+    )
     (out_dir / "filter.json").write_text("null")
     result = {}
-    for tag, rows in variants.items():
+    for (_, tag), rows in variants.items():
         (out_dir / f"predictions{tag}.json").write_text(json.dumps(rows))
         result[tag or "top1"] = engine.report(rows, detections)
     (out_dir / "metrics.json").write_text(json.dumps(result, indent=2))
