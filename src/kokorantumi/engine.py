@@ -1,4 +1,4 @@
-"""Losses, training (detector warm-up, then joint), and evaluation."""
+"""Losses, training (detector warm-up, then joint), and scoring."""
 
 from __future__ import annotations
 
@@ -16,14 +16,28 @@ from torch.utils.data import DataLoader
 from torchvision import ops
 from ultralytics.utils.loss import v8DetectionLoss
 
-from utils.losses import dice_loss
-
 from . import metrics, osgdf
 from .config import Config
 from .data import Radiographs, collate, load_example, load_split
 from .ema import WeightAverage
 from .model import MASK_SIZE, Kokorantumi, expand_boxes
-from .oversample import repeat_small
+
+
+def dice_loss(
+    logits: torch.Tensor, target: torch.Tensor, eps: float = 1e-6
+) -> torch.Tensor:
+    """Soft Dice loss for binary segmentation.
+
+    logits: (B, 1, H, W) raw scores. target: (B, 1, H, W) or (B, H, W) in {0,1}.
+    """
+    if target.dim() == 3:
+        target = target.unsqueeze(1)
+    probs = torch.sigmoid(logits)
+    dims = (2, 3)
+    inter = (probs * target).sum(dims)
+    union = probs.sum(dims) + target.sum(dims)
+    dice = (2 * inter + eps) / (union + eps)
+    return 1 - dice.mean()
 
 
 def seed_everything(seed: int) -> None:
@@ -218,10 +232,10 @@ def train_fold(
     cfg: Config,
     device: str,
     resume: bool = True,
-    test: bool = True,
 ) -> dict:
-    """Detector warm-up, joint training, then test with the best-validation
-    weights. Rerun the same command after a session ends to continue."""
+    """Detector warm-up, then joint training. best.pt holds the weights of the
+    best validation epoch. Rerun after a session ends to continue. The test
+    images are never read here."""
     seed_everything(cfg.seed + fold)
     out_dir.mkdir(parents=True, exist_ok=True)
     split = load_split(data_dir, fold, cfg)
@@ -242,8 +256,7 @@ def train_fold(
 
     model = Kokorantumi(cfg).to(device)
     losses = Losses(model)
-    shown = repeat_small(split["train"], cfg.small_repeat)
-    train_loader = loader(Radiographs(shown, cfg, sg, train=True), cfg, True)
+    train_loader = loader(Radiographs(split["train"], cfg, sg, train=True), cfg, True)
     use_amp = device.startswith("cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     if state:
@@ -255,7 +268,6 @@ def train_fold(
     for number, (stage, epochs) in enumerate(stages):
         if state and number < state["stage"]:
             continue
-        train_loader.dataset.mosaic = cfg.mosaic_prob if stage == "detector" else 0.0
         optimiser, schedule = optimiser_for(model, cfg, epochs, len(train_loader))
         start, averaged = 0, None
         if state and number == state["stage"]:
@@ -299,6 +311,8 @@ def train_fold(
                 line["val_dice"] = metrics.summarise(rows)["dice_per_image"]
                 judged = model
                 if average:
+                    # Validating both also keeps the random sequence of the
+                    # reported runs, so do not drop the first evaluation.
                     # best_raw.pt is what training without averaging would give;
                     # best.pt holds the averaged weights
                     line["val_dice_raw"] = line["val_dice"]
@@ -342,293 +356,4 @@ def train_fold(
             )
         state = None
 
-    result = {"fold": fold, "val_dice": best}
-    if test:
-        result.update(test_fold(data_dir, out_dir, fold, device))
-    return result
-
-
-def test_fold(
-    data_dir: Path,
-    out_dir: Path,
-    fold: int,
-    device: str,
-    overrides: dict | None = None,
-    tag: str = "",
-    part: str = "test",
-) -> dict:
-    """Evaluate best.pt on the test fold (or `part="val"`, to decide things
-    without touching the test images), with detector boxes and with true
-    boxes (the difference is the detector's share of the error).
-
-    `overrides` changes inference settings only (e.g. conf); `tag` keeps the
-    new files beside the originals."""
-    state = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
-    cfg = Config.from_dict({**state["config"], **(overrides or {}), "pretrained": ""})
-    model = Kokorantumi(cfg).to(device)
-    model.load_state_dict(state["model"])
-    records = load_split(data_dir, fold, cfg)[part]
-    rows, detections = evaluate(model, records, cfg, state["sg"], device)
-    oracle_rows, _ = evaluate(model, records, cfg, state["sg"], device, oracle=True)
-    result = {
-        "test": report(rows, detections),
-        "part": part,
-        "test_with_true_boxes": metrics.summarise(oracle_rows),
-    }
-    result["settings"] = overrides or {}
-    (out_dir / f"predictions{tag}.json").write_text(json.dumps(rows))
-    (out_dir / f"predictions_true_boxes{tag}.json").write_text(json.dumps(oracle_rows))
-    (out_dir / f"metrics{tag}.json").write_text(json.dumps(result, indent=2))
-    return result
-
-
-CONF_GRID = (0.02, 0.05, 0.1, 0.15, 0.2, 0.25, 0.35, 0.5)
-
-
-def mask_score(rows) -> float:
-    """Dice on tumour images; a normal image scores 1 if left empty, else 0.
-    Lowering the detector's confidence only helps if it does not draw masks
-    on healthy bone, so both kinds of image count."""
-    total = sum(
-        r["dice"] if r["has_tumour"] else float(r["predicted_pixels"] == 0)
-        for r in rows
-    )
-    return total / len(rows)
-
-
-GATE_GRID = (0.0, 0.3, 0.5, 0.7, 0.8, 0.9)
-
-
-def gated_score(rows, gate: float) -> float:
-    """mask_score if every image below `gate` had its mask removed: a tumour
-    image then scores 0, a normal image 1. Needs no new inference."""
-    total = 0.0
-    for r in rows:
-        if r["probability"] < gate:
-            total += 0.0 if r["has_tumour"] else 1.0
-        else:
-            total += r["dice"] if r["has_tumour"] else float(r["predicted_pixels"] == 0)
-    return total / len(rows)
-
-
-def choose_conf(
-    data_dir: Path,
-    out_dir: Path,
-    fold: int,
-    device: str,
-    grid=CONF_GRID,
-    gates=GATE_GRID,
-    settings: dict | None = None,
-    tag: str = "_tuned",
-) -> dict:
-    """Pick the detection confidence and the mask gate (no mask below this
-    tumour probability) on the validation fold, then test once."""
-    state = torch.load(out_dir / "best.pt", map_location="cpu", weights_only=False)
-    base = Config.from_dict({**state["config"], **(settings or {}), "pretrained": ""})
-    model = Kokorantumi(base).to(device)
-    model.load_state_dict(state["model"])
-    records = load_split(data_dir, fold, base)["val"]
-    table, best, best_score = {}, (grid[0], gates[0]), -1.0
-    for conf in grid:
-        cfg = Config.from_dict({**base.to_dict(), "conf": conf, "mask_gate": 0.0})
-        model.cfg = cfg
-        rows, _ = evaluate(model, records, cfg, state["sg"], device, with_hd95=False)
-        summary = metrics.summarise(rows)
-        by_gate = {str(g): gated_score(rows, g) for g in gates}
-        table[str(conf)] = {
-            "score": by_gate[str(gates[0])],
-            "dice_on_tumours": summary["dice_per_image"],
-            "false_mask_rate": summary["false_mask_rate"],
-            "score_by_gate": by_gate,
-        }
-        for gate in gates:  # strict ">" keeps the lower gate on a tie
-            if by_gate[str(gate)] > best_score:
-                best, best_score = (conf, gate), by_gate[str(gate)]
-    chosen = {"conf": float(best[0]), "mask_gate": float(best[1])}
-    (out_dir / f"conf_sweep{tag}.json").write_text(
-        json.dumps({"validation": table, "chosen": chosen}, indent=2)
-    )
-    result = test_fold(
-        data_dir, out_dir, fold, device, {**(settings or {}), **chosen}, tag=tag
-    )
-    return {"validation": table, "chosen": chosen, **result}
-
-
-def pooled(out_dir: Path, folds: int) -> dict:
-    """Out-of-fold predictions of all finished folds, plus mean and spread."""
-    rows, per_fold = [], []
-    for fold in range(folds):
-        path = out_dir / f"fold_{fold}" / "predictions.json"
-        if path.exists():
-            rows += json.loads(path.read_text())
-            metric_file = path.with_name("metrics.json")
-            per_fold.append(json.loads(metric_file.read_text())["test"])
-    if not rows:
-        raise SystemExit(f"no finished folds under {out_dir}")
-    summary = {"folds_done": len(per_fold), "pooled": metrics.summarise(rows)}
-    for key in ("accuracy", "dice_per_image", "jaccard_per_image", "f1", "map50"):
-        values = [m[key] for m in per_fold]
-        summary[key] = {"mean": float(np.mean(values)), "sd": float(np.std(values))}
-    return summary
-
-
-def operating_points(rows, recalls=(0.8, 0.85, 0.9)) -> dict:
-    """Read off the tumour-probability curve: for each recall target, the
-    highest cut-off that still finds that share of tumours, and the share of
-    normal images left clean there. Read from test images, so descriptive only."""
-    positives = sorted(
-        (r["probability"] for r in rows if r["has_tumour"]), reverse=True
-    )
-    negatives = [r["probability"] for r in rows if not r["has_tumour"]]
-    points = {}
-    for target in recalls:
-        if not positives or not negatives:
-            break
-        cut = positives[int(np.ceil(target * len(positives))) - 1]
-        points[str(target)] = {
-            "cutoff": float(cut),
-            "recall": sum(p >= cut for p in positives) / len(positives),
-            "specificity": sum(p < cut for p in negatives) / len(negatives),
-        }
-    return points
-
-
-SUMMARY_KEYS = ("recall", "specificity", "accuracy", "auc", "dice_per_image")
-
-
-def summary(out_dir: Path, variant: str, folds, tag: str = "") -> dict:
-    """Per-fold table, mean and spread across folds, and the pooled result of
-    every finished fold of one variant."""
-    per_fold, pooled_rows = {}, []
-    for fold in range(folds) if isinstance(folds, int) else folds:
-        path = out_dir / variant / f"fold_{fold}" / f"predictions{tag}.json"
-        if not path.exists():
-            continue
-        rows = json.loads(path.read_text())
-        pooled_rows += rows
-        found = metrics.summarise(rows)
-        per_fold[str(fold)] = {
-            **{k: found[k] for k in (*SUMMARY_KEYS, "false_mask_rate")},
-            "tumour_images": sum(r["has_tumour"] for r in rows),
-            "normal_images": sum(not r["has_tumour"] for r in rows),
-        }
-    if not per_fold:
-        raise SystemExit(f"no finished folds for {variant}{tag} under {out_dir}")
-    spread = {
-        key: {
-            "mean": float(np.mean([f[key] for f in per_fold.values()])),
-            "sd": float(np.std([f[key] for f in per_fold.values()])),
-        }
-        for key in (*SUMMARY_KEYS, "false_mask_rate")
-    }
-    pooled_all = metrics.summarise(pooled_rows)
-    return {
-        "variant": variant + tag,
-        "folds_done": sorted(int(k) for k in per_fold),
-        "per_fold": per_fold,
-        "mean_over_folds": spread,
-        "pooled": {
-            k: pooled_all[k] for k in (*SUMMARY_KEYS, "false_mask_rate", "dice_ci95")
-        },
-        "operating_points": operating_points(pooled_rows),
-    }
-
-
-def leaderboard(out_dir: Path, models: list[str], folds, base: str = "full") -> dict:
-    """One line per model on the same test images: Dice and the detection
-    measures, with the paired Dice difference from `base` and its interval."""
-    table = []
-    for name in models:
-        entry = summary(out_dir, name, folds)
-        row = {
-            "model": name,
-            **{k: entry["pooled"][k] for k in (*SUMMARY_KEYS, "false_mask_rate")},
-            "dice_ci95": entry["pooled"]["dice_ci95"],
-        }
-        if name != base:
-            paired = compare(out_dir, name, folds, base=base)
-            row[f"dice_minus_{base}"] = paired["dice_difference"]["mean"]
-            row["difference_ci95"] = paired["dice_difference"]["ci95"]
-        table.append(row)
-    return {"base": base, "models": table}
-
-
-def compare_tags(
-    out_dir: Path, variant: str, fold: int, tag: str, base_tag: str = ""
-) -> dict:
-    """Same trained model tested two ways (e.g. with and without flip TTA),
-    on the same images: paired Dice difference over the tumour images."""
-    folder = out_dir / variant / f"fold_{fold}"
-    rows = {
-        t: json.loads((folder / f"predictions{t}.json").read_text())
-        for t in (base_tag, tag)
-    }
-    first, second = rows[base_tag], rows[tag]
-    if [r["name"] for r in first] != [r["name"] for r in second]:
-        raise SystemExit("the two tests used different images")
-    difference = [
-        b["dice"] - a["dice"] for a, b in zip(first, second) if a["has_tumour"]
-    ]
-    keys = ("dice_per_image", "recall", "specificity", "auc", "false_mask_rate")
-    summary = {t: metrics.summarise(rows[t]) for t in rows}
-    result = {
-        "metrics": {
-            key: {base_tag or "plain": summary[base_tag][key], tag: summary[tag][key]}
-            for key in keys
-        },
-        "dice_difference": {
-            "meaning": f"{tag} minus {base_tag or 'plain'}, same tumour images",
-            "mean": float(np.mean(difference)),
-            "ci95": metrics.bootstrap(difference, np.mean),
-        },
-    }
-    (folder / f"compare{tag}.json").write_text(json.dumps(result, indent=2))
-    return result
-
-
-def compare(
-    out_dir: Path, variant: str, folds, base: str = "full", tag: str = ""
-) -> dict:
-    """`variant` against `base` on the test images of every fold both finished."""
-    done = [
-        fold
-        for fold in (range(folds) if isinstance(folds, int) else folds)
-        if all(
-            (out_dir / name / f"fold_{fold}" / f"predictions{tag}.json").exists()
-            for name in (base, variant)
-        )
-    ]
-    if not done:
-        raise SystemExit(f"no fold finished by both {base} and {variant}")
-    rows, filters = {}, {}
-    for name in (base, variant):
-        folders = [out_dir / name / f"fold_{fold}" for fold in done]
-        rows[name] = [
-            row
-            for folder in folders
-            for row in json.loads((folder / f"predictions{tag}.json").read_text())
-        ]
-        filters[name] = [
-            json.loads((folder / "filter.json").read_text()) for folder in folders
-        ]
-    first, second = rows[base], rows[variant]
-    if [r["has_tumour"] for r in first] != [r["has_tumour"] for r in second]:
-        raise SystemExit("the two runs were tested on different images")
-    difference = [
-        b["dice"] - a["dice"] for a, b in zip(first, second) if a["has_tumour"]
-    ]
-    summary = {name: metrics.summarise(rows[name]) for name in (base, variant)}
-    keys = ("dice_per_image", "jaccard_per_image", "dice_pooled", "accuracy", "auc")
-    return {
-        "folds": done,
-        "metrics": {
-            key: {base: summary[base][key], variant: summary[variant][key]}
-            for key in keys
-        },
-        "dice_difference": {
-            "meaning": f"{variant} minus {base}, same tumour images",
-            "mean": float(np.mean(difference)),
-            "ci95": metrics.bootstrap(difference, np.mean),
-        },
-        "filters": filters,
-    }
+    return {"fold": fold, "val_dice": best}

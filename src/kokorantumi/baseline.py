@@ -1,4 +1,4 @@
-"""Plain YOLOv8s-seg on the same folds, scored by the same code.
+"""Plain YOLOv8s-seg on the same split, scored by the same code.
 
 Gives the reference for "does our model beat the off-the-shelf one?". The
 labels, split, test images and metrics are ours; the model and its augmentation
@@ -7,7 +7,6 @@ labels, split, test images and metrics are ours; the model and its augmentation
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 
@@ -16,17 +15,10 @@ import numpy as np
 import torch
 import yaml
 
-from . import engine, metrics
+from . import metrics
 from .config import Config
-from .data import Letterbox, load_example, load_split, targets
-
-NAME = "yolov8s_seg"
-YOLO_WEIGHTS = {"yolov8s_seg": "yolov8s-seg.pt", "yolo11s_seg": "yolo11s-seg.pt"}
-
-
-def folder_name(imgsz: int = 0, variant: str = NAME) -> str:
-    """The default size keeps the plain name; others say their size."""
-    return f"{variant}_{imgsz}" if imgsz else variant
+from .data import load_example, load_split, targets
+from .labels import Letterbox
 
 
 def build_dataset(data_dir: Path, fold: int, cfg: Config, folder: Path) -> Path:
@@ -53,7 +45,13 @@ def build_dataset(data_dir: Path, fold: int, cfg: Config, folder: Path) -> Path:
 
 
 def train(
-    data_dir: Path, out_dir: Path, fold: int, cfg: Config, args, variant: str = NAME
+    data_dir: Path,
+    out_dir: Path,
+    fold: int,
+    cfg: Config,
+    device: str,
+    weights: str,
+    epochs: int,
 ) -> Path:
     from ultralytics import YOLO
 
@@ -66,15 +64,14 @@ def train(
             return best
         YOLO(str(last)).train(resume=True)
         return best
-    start = next(w for name, w in YOLO_WEIGHTS.items() if variant.startswith(name))
-    YOLO(start).train(
+    YOLO(weights).train(
         data=str(description),
-        epochs=args.baseline_epochs,
-        imgsz=args.imgsz or cfg.image_size,
+        epochs=epochs,
+        imgsz=cfg.image_size,
         batch=cfg.batch_size,
         workers=cfg.workers,
         seed=cfg.seed + fold,
-        device=0 if args.device.startswith("cuda") else "cpu",
+        device=0 if device.startswith("cuda") else "cpu",
         project=str(out_dir.resolve()),
         name="train",
         exist_ok=True,
@@ -91,16 +88,22 @@ def _mask(polygons, size: int) -> np.ndarray:
 
 
 def rows_at(
-    data_dir: Path, out_dir: Path, fold: int, cfg: Config, args, part: str, grid
+    data_dir: Path,
+    out_dir: Path,
+    fold: int,
+    cfg: Config,
+    device: str,
+    part: str,
+    grid,
 ) -> tuple[dict, list]:
-    """One pass over the images, then rows for every confidence in `grid`:
-    {(conf, tag): rows}, tag "" for the top-1 box like ours, "_all" for every
-    confident box. Also the detections, which do not depend on the confidence."""
+    """One pass over the images, then {confidence: rows} for every confidence
+    in `grid`, keeping the best `max_rois` boxes like our model. Also the
+    detections, which do not depend on the confidence."""
     from ultralytics import YOLO
 
     model = YOLO(str(out_dir / "train" / "weights" / "best.pt"))
     size = cfg.image_size
-    variants = {(conf, tag): [] for conf in grid for tag in ("", "_all")}
+    by_conf = {conf: [] for conf in grid}
     detections = []
     for record in load_split(data_dir, fold, cfg)[part]:
         _, truth_polygons = load_example(record, size)
@@ -109,10 +112,10 @@ def rows_at(
         letterbox = Letterbox.build(height, width, size)
         result = model.predict(
             record["image_path"],
-            imgsz=args.imgsz or size,
+            imgsz=size,
             conf=0.001,
             iou=cfg.nms_iou,
-            device=0 if args.device.startswith("cuda") else "cpu",
+            device=0 if device.startswith("cuda") else "cpu",
             verbose=False,
         )[0]
         scores = result.boxes.conf.cpu().numpy() if len(result.boxes) else np.zeros(0)
@@ -130,10 +133,9 @@ def rows_at(
             else np.zeros((0, 4))
         )
         detections.append({"boxes": corners, "scores": scores[order], "truth": boxes})
-        for (conf, tag), rows in variants.items():
+        for conf, rows in by_conf.items():
             keep = [k for k, s in enumerate(scores[order]) if s >= conf]
-            if not tag:
-                keep = keep[: cfg.max_rois]
+            keep = keep[: cfg.max_rois]
             predicted = _mask([shapes[k] for k in keep if len(shapes[k]) > 2], size)
             rows.append(
                 {
@@ -144,18 +146,4 @@ def rows_at(
                     "hd95": metrics.hd95(predicted, truth),
                 }
             )
-    return variants, detections
-
-
-def score(data_dir: Path, out_dir: Path, fold: int, cfg: Config, args) -> dict:
-    """Test the best weights; write rows in the format `compare` reads."""
-    variants, detections = rows_at(
-        data_dir, out_dir, fold, cfg, args, "test", (cfg.conf,)
-    )
-    (out_dir / "filter.json").write_text("null")
-    result = {}
-    for (_, tag), rows in variants.items():
-        (out_dir / f"predictions{tag}.json").write_text(json.dumps(rows))
-        result[tag or "top1"] = engine.report(rows, detections)
-    (out_dir / "metrics.json").write_text(json.dumps(result, indent=2))
-    return result
+    return by_conf, detections

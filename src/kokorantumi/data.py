@@ -18,12 +18,11 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
-from data.make_folds import assign_folds, assign_holdout, cv_roles, fold_summary
-from data.osgdf_preprocessing import apply_sg_filter
-from data.prepare_btxrd import convert, print_report
-from data.prepare_dataset import Letterbox, parse_label_file
-
+from .btxrd import convert, print_report
 from .config import Config
+from .labels import Letterbox, parse_label_file
+from .osgdf import apply_sg_filter
+from .splits import assign_folds, assign_holdout, cv_roles, fold_summary
 
 HASH_DISTANCE = 6
 
@@ -167,37 +166,6 @@ def augment(image, polygons, rng):
     return image.astype(np.float32), polygons
 
 
-def mosaic(parts, rng, min_visible: float = 0.4):
-    """Four images on one canvas, then a random crop resized back to full size.
-
-    A tumour is kept only if at least `min_visible` of its box survives the
-    crop; the crop is never smaller than one original image, so no tumour is
-    shrunk below half its size."""
-    size = parts[0][0].shape[0]
-    canvas = np.zeros((2 * size, 2 * size), dtype=np.float32)
-    polygons = []
-    for k, (image, shapes) in enumerate(parts):
-        dx, dy = (k % 2) * size, (k // 2) * size
-        canvas[dy : dy + size, dx : dx + size] = image
-        polygons += [p + (dx, dy) for p in shapes]
-    side = int(rng.uniform(size, 2 * size))
-    x0, y0 = (int(rng.integers(0, 2 * size - side + 1)) for _ in range(2))
-    scale = size / side
-    crop = cv2.resize(
-        canvas[y0 : y0 + side, x0 : x0 + side],
-        (size, size),
-        interpolation=cv2.INTER_AREA,
-    )
-    kept = []
-    for points in polygons:
-        moved = (points - (x0, y0)) * scale
-        full = np.ptp(moved, axis=0).prod()
-        clipped = np.clip(moved, 0, size)
-        if full > 0 and np.ptp(clipped, axis=0).prod() / full >= min_visible:
-            kept.append(clipped)
-    return crop, kept
-
-
 def targets(polygons, size: int):
     mask = np.zeros((size, size), dtype=np.uint8)
     boxes = []
@@ -213,7 +181,6 @@ def targets(polygons, size: int):
 class Radiographs(Dataset):
     def __init__(self, records, cfg: Config, sg: dict | None, train: bool = False):
         self.records, self.cfg, self.sg, self.train = records, cfg, sg, train
-        self.mosaic = 0.0  # set by the training loop for the detector stage
 
     def __len__(self):
         return len(self.records)
@@ -232,13 +199,7 @@ class Radiographs(Dataset):
         image, polygons = self._load(record)
         if self.train:
             rng = np.random.default_rng(int(torch.randint(2**31, (1,))))
-            if rng.random() < self.mosaic:
-                others = rng.integers(0, len(self.records), 3)
-                parts = [(image, polygons)] + [
-                    self._load(self.records[i]) for i in others
-                ]
-                order = rng.permutation(4)
-                image, polygons = mosaic([parts[i] for i in order], rng)
+            rng.random()  # unused, but the reported runs drew it: keep the sequence
             image, polygons = augment(image, polygons, rng)
         mask, boxes = targets(polygons, self.cfg.image_size)
         return {

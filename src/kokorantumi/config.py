@@ -1,4 +1,4 @@
-"""Every setting in one place. [P] = paper, [R] = our research choice."""
+"""Every setting in one place. [P] = paper, [R] = our choice."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ class Config:
     # data
     image_size: int = 512  # [P]
     n_folds: int = 5  # [P]
-    seed: int = 42
+    seed: int = 42  # split seed when preparing data, run seed when training
     use_osgdf: bool = True
     sg_mode: str = "2d"  # "2d" surface fit, or "separable": rows then columns
 
@@ -36,21 +36,13 @@ class Config:
     gt_box_prob: float = 0.5  # [R] teacher forcing
     mask_weight: float = 1.0  # [R]
     cls_weight: float = 0.5  # [R]
-    mosaic_prob: float = 0.0  # detector stage only: 4 images in one, then a crop
-    small_repeat: int = 1  # times each small-tumour training image is shown
-    ema: float = 0.0  # joint stage: decay of the averaged weights, 0 = off
+    ema: float = 0.998  # joint stage: decay of the averaged weights, 0 = off
     workers: int = 2
 
     # inference
     conf: float = 0.25  # [R]
     nms_iou: float = 0.7  # [R]
     max_rois: int = 1  # [R] top-1; raise to union several lesions
-    decision: str = "classifier"  # "either": tumour if classifier or a box says so
-    tta: int = 0  # 1: also look at the left-right flipped image and fuse the boxes
-    mask_gate: float = 0.0  # draw no mask when the tumour probability is below this
-    rescue_prob: float = 2.0  # no box above conf: still use the best weaker boxes
-    rescue_min: float = 0.001  # ...when the tumour probability is at least this
-    rescue_k: int = 1  # ...taking at most this many boxes, scores >= rescue_min
 
     def to_dict(self) -> dict:
         return asdict(self)

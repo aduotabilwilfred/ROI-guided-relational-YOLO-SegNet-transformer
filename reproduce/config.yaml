@@ -1,0 +1,55 @@
+# Every setting behind the reported results. The code reads this file, so
+# changing a value here changes the run.
+
+dataset: https://www.kaggle.com/datasets/mohamedmgdan/bone-tumor-x-ray-with-object-detection
+
+split:
+  seed: 42            # 70/15/15, near-identical X-rays kept together
+  part: holdout
+
+# Best Dice on the validation images while at least this share of normal
+# validation images has no mask. Used for every model.
+min_normal_clean: 0.95
+
+ours:
+  runs:
+    ema_seed44: {seed: 44, confidence: 0.15}   # the single model to keep
+    ema_seed45: {seed: 45, confidence: 0.30}
+  settings:
+    image_size: 512
+    # filter: window and order are chosen on training images
+    use_osgdf: true
+    sg_mode: 2d
+    # model, 12,292,213 parameters
+    embed_dim: 128
+    dropout: 0.2
+    use_biformer: true
+    use_rtrb: true
+    attention: both
+    residual: add
+    tumour_scale: 1.1     # crop around the tumour box
+    context_scale: 2.0    # crop of its surroundings
+    ring: false           # true blanks the tumour out of the surroundings
+    pretrained: yolov8s.pt
+    # training
+    det_epochs: 100       # detector alone
+    epochs: 50            # everything together
+    batch_size: 16
+    lr: 0.0001
+    weight_decay: 0.05
+    warmup_epochs: 3
+    gt_box_prob: 0.5
+    mask_weight: 1.0
+    cls_weight: 0.5
+    ema: 0.998            # weight averaging during the 50 joint epochs
+    # detection during training; testing uses each run's confidence above
+    conf: 0.25
+    nms_iou: 0.7
+    max_rois: 1           # one outline per X-ray
+
+yolov8s_seg:
+  weights: yolov8s-seg.pt
+  epochs: 150             # other settings: Ultralytics 8.4.241 defaults
+  runs:
+    yolov8s_seg_seed44: {seed: 44, confidence: 0.30}
+    yolov8s_seg_seed45: {seed: 45, confidence: 0.25}

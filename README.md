@@ -1,161 +1,83 @@
-# Eastwood Otabil
+# Finding and outlining bone tumours in X-rays
 
-ROI-guided relational YOLO-SegNet transformer for lightweight bone tumor segmentation and classification from X-ray images.
+A rebuild of the ROI-guided relational YOLO-SegNet transformer (Natarajan et al.,
+Scientific Reports 16:14603, 2026), trained and tested on the public BTXRD
+dataset.
 
 **Author:** Eastwood & Otabil
 
-## Project Organization
+This is a research model. It is not for use with patients.
 
-```
-.
-├── .dvc
-├── .dvcignore
-├── .git
-├── .gitignore
-├── .pre-commit-config.yaml
-├── LICENSE
-├── Makefile
-├── README.md
-├── data
-│   ├── processed
-│   └── raw
-├── docs
-├── dvc.lock
-├── dvc.yaml
-├── ml-env
-├── models
-├── notebooks
-├── outputs
-├── pyproject.toml
-├── references
-├── reports
-├── requirements.in
-├── requirements.txt
-├── setup.cfg
-└── src
-    ├── __init__.py
-    ├── data
-    │   ├── __init__.py
-    │   ├── build_fold_ultralytics.py
-    │   ├── fold_calibration.py
-    │   ├── make_folds.py
-    │   ├── osgdf_preprocessing.py
-    │   ├── prepare_dataset.py
-    │   └── run_osgdf.py
-    ├── features
-    │   └── __init__.py
-    ├── models
-    │   ├── __init__.py
-    │   ├── fheo.py
-    │   ├── train.py
-    │   └── train_handoff.py
-    └── utils
-        ├── __init__.py
-        ├── allmlp_decoder.py
-        ├── bilra_attention.py
-        ├── efficient_attention.py
-        ├── losses.py
-        ├── osgdf_diagnostic.py
-        ├── relational_head.py
-        ├── roi_partition.py
-        └── rtrb.py
-```
+## Results
 
-## Getting Started
+557 test X-rays (280 with a tumour, 277 normal). Each figure is the average of two
+training runs with different seeds. A missed tumour counts as Dice 0.
 
-### Prerequisites
+| | Ours (12.3M parameters) | YOLOv8s-seg |
+|---|---|---|
+| Dice (95% interval) | **0.559** (0.515 to 0.600) | 0.530 (0.490 to 0.570) |
+| Normal X-rays left clean | 97.5% | 95.3% |
+| AUC, tumour or normal | 0.969 | 0.940 |
+| Accuracy at a 0.5 cut-off | 89.9% | 79.8% |
 
-- [uv](https://github.com/astral-sh/uv) — fast Python package manager (`pip install uv`)
-- [DVC](https://dvc.org/) — data version control (`pip install dvc`)
+Ours minus YOLOv8s-seg: Dice +0.028, 95% interval -0.003 to +0.062. The interval
+includes zero, so the difference is not statistically significant. A 0.5 cut-off
+does not suit YOLO's scores, so compare the AUC rather than the accuracy.
 
+Every number is in [reproduce/expected.json](reproduce/expected.json).
 
-### Setup
+## Reproduce
+
+| Goal | Notebook | Time on Kaggle |
+|---|---|---|
+| Check the reported scores with the saved models | [2_test.ipynb](reproduce/2_test.ipynb) | about 15 minutes |
+| Train everything again | [1_train.ipynb](reproduce/1_train.ipynb) | about 6 hours, two T4 GPUs |
+
+Upload the notebook to Kaggle and follow its first cell. The first gives the
+reported scores within rounding. The second gives similar scores, not equal ones,
+because GPU training is not exactly repeatable.
+
+**Trained models:** not published yet. They are needed for `2_test.ipynb`.
+
+The same steps by hand:
 
 ```bash
-make setup        # create virtual environment and install all dependencies
+pip install -r requirements.txt && pip install -e .
+python -m kokorantumi.cli prepare --raw /path/to/BTXRD
+python -m kokorantumi.cli train --run ema_seed44     # and the three other runs
+python -m kokorantumi.cli select                     # confidences, validation images
+python -m kokorantumi.cli test --confidences selected
 ```
 
-`make setup` recompiles `requirements.txt` from `requirements.in` on your own
-machine via `uv pip compile`, so `torch`/`ultralytics` resolve to whatever
-build (CPU or a CUDA build matching your GPU/driver) works locally. Always
-(re)run `make setup` on each machine rather than doing a plain
-`pip install -r requirements.txt` from someone else's committed lock file —
-it was generated for their hardware, not necessarily yours.
+With the saved models in `outputs/runs`, use `test` and then `check` instead of the
+last three commands.
 
-### Get the Dataset
+All settings are in [reproduce/config.yaml](reproduce/config.yaml), and the code
+reads that file. The data is the
+[Kaggle copy of BTXRD](https://www.kaggle.com/datasets/mohamedmgdan/bone-tumor-x-ray-with-object-detection)
+(`images/`, `Annotations/`, `dataset.csv`).
 
-There is **no shared DVC remote with the data pushed to it** — `data/`,
-`outputs/`, and `runs/` are all git-ignored, and `data/raw/actual_dataset` is
-a plain (non-DVC-tracked) pipeline dependency. Every clone must fetch the
-raw dataset itself:
+## What is where
 
-1. Download **"Bone_Tumor - vdataset bone_tumor-0krk1"** from Roboflow
-   (YOLOv8 Oriented Object Detection export, 809 images — see
-   `data/raw/actual_dataset/README.roboflow.txt` for the export this repo
-   was built against).
-2. Unzip it into `data/raw/actual_dataset` so it contains `train/`, `valid/`,
-   and `data.yaml` directly (matching the layout Roboflow exports).
-3. Verify it's the same data everyone else is using:
-   ```bash
-   dvc status
-   ```
-   `dvc.lock` records the expected hash for `data/raw/actual_dataset`
-   (`b104f56072fa7b946c33130af46da51c.dir`, 1622 files). If `dvc status`
-   reports that dependency as changed, your download differs from the one
-   the pipeline outputs were built from — the pipeline will still run, but
-   results may not match exactly.
+| Folder | Contents |
+|---|---|
+| `reproduce/` | Settings, reported scores and the two notebooks |
+| `src/kokorantumi/` | The code behind the reported results, and nothing else |
+| `tests/` | `python -m pytest` |
+| `docs/` | [Equations](docs/equations.md) and [differences from the paper](docs/differences.md) |
+| `references/` | The paper |
+| `archive/` | [Earlier experiments and the first pipeline](archive/README.md), not needed to reproduce |
 
-### Run the Data Pipeline
+The main modules: `data.py` (split, masks, augmentation), `osgdf.py` (filter),
+`model.py` (network), `engine.py` (training and scoring), `baseline.py`
+(YOLOv8s-seg), `final.py` (confidences, test, check).
 
-```bash
-make data            # dvc repro build_fold_ultralytics — CPU only, no GPU needed
-```
+## Limits
 
-Runs `prepare_dataset → make_folds → fold_calibration → build_fold_ultralytics`.
-All of it is OpenCV/NumPy/SciPy, so it reproduces identically on a GPU-less machine.
-
-### Train the Two-Stage Model
-
-Training is split into two GPU-bound stages:
-
-1. **Stage 1 — Train Detector (YOLOv8-seg):**
-   ```bash
-   make train_detector  # dvc repro train_detector — trains YOLOv8-seg per fold
-   ```
-   Produces the frozen detector weights (`best.pt` per fold) required by the relational head.
-
-2. **Stage 2 — Train Relational Segmentation Head:**
-   ```bash
-   make train_head      # dvc repro train_head — trains BiLRA + RTrB + AllMLPDecoder head
-   ```
-   Hooks neck features from the frozen detector and trains the relational head end-to-end.
-
-3. **Optional — Hyperparameter Tuning (FHEO):**
-   ```bash
-   make tune_fheo       # dvc repro tune_fheo — runs Fire Hawk + Election Optimizer
-   ```
-   Evaluates hyperparameter candidates on the `val` split for fold 0 and exports `outputs/fheo/best_params.json`.
-
-### Run All Default Pipeline Steps
-
-```bash
-make all             # runs: data → train_detector → train_head
-```
-
-### Other Commands
-
-```bash
-make clean           # remove cache directories and virtual environment
-```
-
-## Data & Model Versioning
-
-- **Git** tracks the directory structures of `data/` and `models/`, but their actual contents (large datasets and model weights) are excluded from Git using `.gitignore`. This ensures the folder hierarchy is preserved without committing heavy binary files.
-- **DVC (Data Version Control)** is used to track and version the actual dataset files and model checkpoints.
-
-> [!NOTE]
-> `.dvc/config` points at a Google Drive remote, but it requires a
-> `service_account.json` that is intentionally git-ignored and not shared.
-> `dvc push`/`dvc pull` won't work for collaborators, since
-> `dvc repro` never needs a remote; it just reruns pipeline stages locally
-> based on file hashes. Data is reproduced.
+- The model misses tumours: 56 and 43 of the 280 tumour X-rays at a 0.5 cut-off,
+  for seeds 44 and 45. Small tumours are missed most.
+- It draws one outline per X-ray, so a second tumour is not drawn.
+- One dataset, with no patient IDs. Near-identical X-rays are kept together, but two
+  different X-rays of one patient could still be in different parts.
+- The same test images were used in earlier comparisons. The final models were scored
+  on them once.

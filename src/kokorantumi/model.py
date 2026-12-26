@@ -13,14 +13,14 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.flop_counter import FlopCounterMode
 from torchvision import ops
 from ultralytics.nn.tasks import DetectionModel
 
-from utils.bilra_attention import BiLevelRoutingAttention
-
+from .attention import BiLevelRoutingAttention
 from .config import Config
-from .tta import flip_boxes, fuse_boxes
 
+TARGET_PARAMS, TARGET_GFLOPS = 12.3e6, 18.6e9  # the paper's
 SPPF_INDEX = 9
 FEATURE_LAYERS = (2, 15, 18, 21)  # P2, N3, N4, N5
 FEATURE_CHANNELS = (64, 128, 256, 512)
@@ -271,36 +271,10 @@ class Kokorantumi(nn.Module):
         # only boxes at or above cfg.conf become regions for the mask decoder.
         limit = max(100, self.cfg.max_rois)
         found = self.detections(raw, 0.001, limit)
-        flipped_probability = None
-        if self.cfg.tta:
-            _, raw_flip, logits_flip = self.encode(images.flip(-1))
-            size = self.cfg.image_size
-            found = [
-                fuse_boxes(
-                    [(boxes, scores), (flip_boxes(boxes_f, size), scores_f)],
-                    limit=limit,
-                )
-                for (boxes, scores), (boxes_f, scores_f) in zip(
-                    found, self.detections(raw_flip, 0.001, limit)
-                )
-            ]
-            flipped_probability = logits_flip.sigmoid()
         results = []
         for i, (boxes, scores) in enumerate(found):
             probability = float(logits[i].sigmoid())
-            if flipped_probability is not None:
-                probability = (probability + float(flipped_probability[i])) / 2
-            if self.cfg.decision == "either" and len(scores):
-                probability = max(probability, float(scores.max()))
             rois = boxes[scores >= self.cfg.conf][: self.cfg.max_rois]
-            if (
-                oracle_boxes is None
-                and not len(rois)
-                and probability >= self.cfg.rescue_prob
-            ):
-                # The classifier says tumour but no box clears the confidence
-                # bar: use the best weaker candidates instead of nothing.
-                rois = boxes[scores >= self.cfg.rescue_min][: self.cfg.rescue_k]
             if oracle_boxes is not None:
                 rois = oracle_boxes[i].to(images.device)
             if len(rois):
@@ -308,8 +282,6 @@ class Kokorantumi(nn.Module):
                 mask = self.paste(self.decoder(features, rois, index), rois)
             else:
                 mask = images.new_zeros(images.shape[-2:])
-            if probability < self.cfg.mask_gate:
-                mask = torch.zeros_like(mask)
             results.append(
                 {
                     "mask": mask,
@@ -319,3 +291,38 @@ class Kokorantumi(nn.Module):
                 }
             )
         return results
+
+
+def budget(cfg: Config, device: str = "cpu") -> dict:
+    """Count the parameters and FLOPs, against the paper's targets."""
+    model = Kokorantumi(Config.from_dict({**cfg.to_dict(), "pretrained": ""}))
+    model = model.to(device).eval()
+    table = {
+        name: sum(p.numel() for p in module.parameters())
+        for name, module in (
+            ("detector", model.detector),
+            ("decoder", model.decoder),
+            ("classifier", model.classifier),
+        )
+    }
+    total = sum(table.values())
+    image = torch.zeros(1, 3, cfg.image_size, cfg.image_size, device=device)
+    with torch.no_grad():
+        with FlopCounterMode(display=False) as counter:
+            features = model.encode(image)[0]
+        encoder = counter.get_total_flops()
+        roi = torch.tensor([[100.0, 100.0, 300.0, 300.0]], device=device)
+        with FlopCounterMode(display=False) as counter:
+            model.decoder(features, roi, torch.zeros(1, device=device))
+        decoder = counter.get_total_flops()
+    return {
+        "parameters": table,
+        "total_parameters": total,
+        "parameter_error_percent": round(100 * (total / TARGET_PARAMS - 1), 2),
+        "gflops_detector": round(encoder / 1e9, 2),
+        "gflops_per_roi": round(decoder / 1e9, 2),
+        "gflops_one_roi": round((encoder + decoder) / 1e9, 2),
+        "gflops_error_percent": round(
+            100 * ((encoder + decoder) / TARGET_GFLOPS - 1), 2
+        ),
+    }

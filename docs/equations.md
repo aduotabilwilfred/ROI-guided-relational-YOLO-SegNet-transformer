@@ -37,6 +37,8 @@ OSGDF denoising -> YOLOv8 detection -> ROI-guided relational segmentation -> ima
 - f_out = [f_SA ; f_CA] -> 2C channels; reduce to C with a 1x1 conv [A].
 
 ### 2.6 FHEO (Eq. 21-26)
+Not used for the reported results. The code is in `archive/experiments/code/fheo.py`.
+
 Fire Hawk [S, Azizi 2023]
 - Init: x = x_min + rand (x_max - x_min)   (paper's Eq. 21 drops the "+")
 - D = Euclidean distance between hawk and prey.
@@ -72,12 +74,12 @@ Latency and memory have not been measured.
 ## 4. Training [P unless tagged]
 50 epochs, batch 16, AdamW, lr 1e-4, cosine schedule; Dice loss (segmentation) + BCE (classification).
 Augment: flip, rotation, zoom, contrast; apply geometry to image and mask together.
-Ours [A]: 100 detector warm-up epochs, then 50 joint. Total loss = detection + 0.5 image BCE + mask (BCE + Dice), mask loss on tumour regions only.
+Ours [A]: 100 detector warm-up epochs, then 50 joint with averaged weights (decay 0.998). Total loss = detection + 0.5 image BCE + mask (BCE + Dice), mask loss on tumour regions only.
 
 ## 5. Data and evaluation
-- Primary: BTXRD (polygon masks) [A]. Secondary: Roboflow 809 (box labels; report as box-Dice).
-- Five folds, 3 train / 1 validation / 1 test, grouped against duplicates. BTXRD has no patient ID.
-- Report per-image Dice on tumour images, pooled Dice, false masks on normal images, classification metrics per fold.
+- BTXRD with polygon masks [A], split 70/15/15 with near-identical X-rays kept together. BTXRD has no patient ID.
+- Per-image Dice on tumour images (a miss scores 0), false masks on normal images, and classification metrics, averaged over two seeds.
+- An earlier five-fold run is described in `archive/README.md`.
 
 ## 6. Sources
 - Paper: https://doi.org/10.1038/s41598-026-44297-8
