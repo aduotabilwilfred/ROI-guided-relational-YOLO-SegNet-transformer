@@ -68,9 +68,15 @@ reads that file. The data is the
 | `references/` | The paper |
 | `archive/` | [Earlier experiments and the first pipeline](archive/README.md), not needed to reproduce |
 
-The main modules: `data.py` (split, masks, augmentation), `osgdf.py` (filter),
-`model.py` (network), `engine.py` (training and scoring), `baseline.py`
-(YOLOv8s-seg), `final.py` (confidences, test, check).
+Inside `src/kokorantumi/`:
+
+| Part | Contents |
+|---|---|
+| `cli.py`, `settings.py`, `config.py` | The commands, and the reader for `reproduce/config.yaml` |
+| `data/` | `btxrd.py` reads the raw files, `labels.py` outlines and resizing, `splits.py` the 70/15/15 split, `filtering.py` the Savitzky-Golay filter, `dataset.py` loading and augmentation |
+| `models/` | `network.py` our model, `attention.py` BiFormer attention, `yolo_baseline.py` YOLOv8s-seg |
+| `training/` | `train.py` the training loop, `losses.py`, `ema.py` weight averaging |
+| `evaluation/` | `metrics.py`, `predict.py`, and `final_test.py` for the confidences, final test and check |
 
 ## Limits
 

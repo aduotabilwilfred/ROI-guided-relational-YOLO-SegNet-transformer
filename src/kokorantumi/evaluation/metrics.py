@@ -112,7 +112,7 @@ def bootstrap(values, statistic, rounds: int = 1000, seed: int = 0):
 
 
 def summarise(rows: list[dict]) -> dict:
-    """rows: one dict per image, as written by engine.evaluate."""
+    """rows: one dict per image, as written by predict.evaluate."""
     truth = np.array([r["has_tumour"] for r in rows], bool)
     called = np.array([r["probability"] >= 0.5 for r in rows], bool)
     result = confusion_metrics(

@@ -10,11 +10,19 @@ import cv2
 import numpy as np
 import torch
 
-from . import baseline, engine, metrics
-from .config import Config
-from .data import HOLDOUT, Radiographs, load_example, load_split, targets
-from .model import Kokorantumi
-from .settings import Settings
+from ..config import Config
+from ..data.dataset import (
+    HOLDOUT,
+    Radiographs,
+    load_example,
+    load_split,
+    targets,
+)
+from ..models import yolo_baseline
+from ..models.network import Kokorantumi
+from ..settings import Settings
+from . import metrics
+from .predict import evaluate, report
 
 CONF_GRID = tuple(round(0.05 * step, 2) for step in range(1, 19))
 EXAMPLES = 12
@@ -78,7 +86,7 @@ def measure(rows: list[dict], shares: dict[str, float]) -> dict:
 def rows_by_confidence(data_dir, folder, name, settings, device, part, grid):
     """({confidence: rows}, detections) of one trained run."""
     if name in settings.yolo:
-        return baseline.rows_at(
+        return yolo_baseline.rows_at(
             data_dir, folder, HOLDOUT, settings.config(name), device, part, grid
         )
     model, cfg, sg = load_model(folder, grid[0], device)
@@ -86,9 +94,7 @@ def rows_by_confidence(data_dir, folder, name, settings, device, part, grid):
     by_conf, detections = {}, []
     for conf in grid:
         model.cfg = Config.from_dict({**cfg.to_dict(), "conf": conf})
-        by_conf[conf], detections = engine.evaluate(
-            model, records, model.cfg, sg, device
-        )
+        by_conf[conf], detections = evaluate(model, records, model.cfg, sg, device)
     return by_conf, detections
 
 
@@ -192,7 +198,7 @@ def test(
             "normal_left_clean": float(np.mean(clean)),
             "mask_touches_tumour": measured["mask_touches_tumour"],
             "by_size": measured["by_size"],
-            "all_metrics": engine.report(rows, detections),
+            "all_metrics": report(rows, detections),
         }
 
     def average(group):

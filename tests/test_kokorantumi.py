@@ -10,12 +10,17 @@ import pytest
 import torch
 import yaml
 
-from kokorantumi import baseline, cli, engine, final, metrics, osgdf
+from kokorantumi import cli
 from kokorantumi.config import Config
-from kokorantumi.data import HOLDOUT, load_split, prepare
-from kokorantumi.ema import WeightAverage
-from kokorantumi.model import Kokorantumi, budget
+from kokorantumi.data import filtering
+from kokorantumi.data.dataset import HOLDOUT, load_split, prepare
+from kokorantumi.evaluation import final_test, metrics
+from kokorantumi.models import yolo_baseline
+from kokorantumi.models.network import Kokorantumi, budget
 from kokorantumi.settings import DEFAULT, Settings
+from kokorantumi.training.ema import WeightAverage
+from kokorantumi.training.losses import Losses
+from kokorantumi.training.train import train_fold
 
 SMALL = {
     "image_size": 256,
@@ -125,9 +130,11 @@ def test_both_filter_forms_are_calibrated_with_their_own_kernel():
     ramp[40:90, 40:90] += 0.15
     images = [np.clip(ramp + rng.normal(0, 0.03, ramp.shape), 0, 1)]
     for mode in ("2d", "separable"):
-        chosen = osgdf.calibrate(images, iterations=3, mode=mode)
+        chosen = filtering.calibrate(images, iterations=3, mode=mode)
         assert chosen["mode"] == mode
-    assert osgdf.score(images, 9, 2, "2d") != osgdf.score(images, 9, 2, "separable")
+    assert filtering.score(images, 9, 2, "2d") != filtering.score(
+        images, 9, 2, "separable"
+    )
 
 
 def test_holdout_split_is_grouped_and_roughly_70_15_15(tmp_path):
@@ -193,7 +200,7 @@ def test_model_learns_with_and_without_each_part(part):
         "boxes": [torch.tensor([[60.0, 60.0, 150.0, 170.0]]), torch.zeros(0, 4)],
     }
     batch["mask"][0, 0, 60:170, 60:150] = 1
-    total, parts = engine.Losses(model)(model, batch, "cpu", joint=True)
+    total, parts = Losses(model)(model, batch, "cpu", joint=True)
     total.backward()
     assert torch.isfinite(total) and parts["segmentation"] > 0
     assert model.decoder.predict.weight.grad.abs().sum() > 0
@@ -229,20 +236,20 @@ def test_averaging_does_not_change_training_and_a_stopped_run_resumes(data, tmp_
         return torch.load(path, map_location="cpu", weights_only=False)
 
     plain, folder = tmp_path / "plain", tmp_path / "ema"
-    engine.train_fold(data, plain, 0, Config(**{**SMALL, "ema": 0.0}), "cpu")
+    train_fold(data, plain, 0, Config(**{**SMALL, "ema": 0.0}), "cpu")
     cfg = Config(**SMALL)
-    engine.train_fold(data, folder, 0, cfg, "cpu")
+    train_fold(data, folder, 0, cfg, "cpu")
     raw, average = load(folder / "best_raw.pt"), load(folder / "best.pt")
     same = load(plain / "best.pt")["model"]
     assert all(torch.equal(raw["model"][k], same[k]) for k in same)
     assert any(not torch.equal(raw["model"][k], average["model"][k]) for k in same)
     with pytest.raises(SystemExit, match="different settings"):
-        engine.train_fold(data, folder, 0, Config(**{**SMALL, "lr": 1e-3}), "cpu")
+        train_fold(data, folder, 0, Config(**{**SMALL, "lr": 1e-3}), "cpu")
 
     last = load(folder / "last.pt")  # pretend one more epoch is due
     last["config"]["epochs"] = 2
     torch.save(last, folder / "last.pt")
-    engine.train_fold(data, folder, 0, Config(**{**SMALL, "epochs": 2}), "cpu")
+    train_fold(data, folder, 0, Config(**{**SMALL, "epochs": 2}), "cpu")
     updates = load(folder / "last.pt")["average"]["updates"]
     assert updates == 2 * last["average"]["updates"]
 
@@ -253,7 +260,7 @@ def test_checkpoints_saved_before_the_reorganisation_still_load(tmp_path):
     old = {**cfg.to_dict(), "tta": 0, "mask_gate": 0.0, "decision": "classifier"}
     state = {"model": model.state_dict(), "sg": None, "config": old}
     torch.save(state, tmp_path / "best.pt")
-    loaded, own, _ = final.load_model(tmp_path, 0.15, "cpu")
+    loaded, own, _ = final_test.load_model(tmp_path, 0.15, "cpu")
     assert own.conf == 0.15
     image = torch.rand(1, 3, 256, 256)
     model.cfg = own
@@ -269,7 +276,7 @@ def test_every_command_from_raw_data_to_the_check(tmp_path, monkeypatch, capsys)
     raw["yolov8s_seg"].update(epochs=1, weights="yolov8s-seg.yaml")
     raw["min_normal_clean"] = 0.0  # barely trained models
     (tmp_path / "config.yaml").write_text(yaml.safe_dump(raw))
-    monkeypatch.setattr(final.select, "__defaults__", ((0.001, 0.01),))
+    monkeypatch.setattr(final_test.select, "__defaults__", ((0.001, 0.01),))
     monkeypatch.setattr(Config, "workers", 0)
 
     def command(*args):
@@ -299,8 +306,10 @@ def test_every_command_from_raw_data_to_the_check(tmp_path, monkeypatch, capsys)
 
 def test_yolo_rows_use_our_split_and_format(data, tmp_path):
     cfg = Config(**SMALL)
-    baseline.train(data, tmp_path / "y", HOLDOUT, cfg, "cpu", "yolov8s-seg.yaml", 1)
-    by_conf, boxes = baseline.rows_at(
+    yolo_baseline.train(
+        data, tmp_path / "y", HOLDOUT, cfg, "cpu", "yolov8s-seg.yaml", 1
+    )
+    by_conf, boxes = yolo_baseline.rows_at(
         data, tmp_path / "y", HOLDOUT, cfg, "cpu", "test", (0.001, 0.5)
     )
     names = [r["name"] for r in by_conf[0.5]]

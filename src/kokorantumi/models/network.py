@@ -17,8 +17,8 @@ from torch.utils.flop_counter import FlopCounterMode
 from torchvision import ops
 from ultralytics.nn.tasks import DetectionModel
 
+from ..config import Config
 from .attention import BiLevelRoutingAttention
-from .config import Config
 
 TARGET_PARAMS, TARGET_GFLOPS = 12.3e6, 18.6e9  # the paper's
 SPPF_INDEX = 9

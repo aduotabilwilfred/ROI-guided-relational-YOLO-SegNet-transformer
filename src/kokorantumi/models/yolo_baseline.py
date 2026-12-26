@@ -15,10 +15,10 @@ import numpy as np
 import torch
 import yaml
 
-from . import metrics
-from .config import Config
-from .data import load_example, load_split, targets
-from .labels import Letterbox
+from ..config import Config
+from ..data.dataset import load_example, load_split, targets
+from ..data.labels import Letterbox
+from ..evaluation import metrics
 
 
 def build_dataset(data_dir: Path, fold: int, cfg: Config, folder: Path) -> Path:

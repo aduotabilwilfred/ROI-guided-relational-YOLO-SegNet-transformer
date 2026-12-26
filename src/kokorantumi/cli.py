@@ -16,10 +16,12 @@ from pathlib import Path
 
 import torch
 
-from . import baseline, engine, final
-from .data import HOLDOUT, prepare
-from .model import budget
+from .data.dataset import HOLDOUT, prepare
+from .evaluation import final_test
+from .models import yolo_baseline
+from .models.network import budget
 from .settings import DEFAULT, Settings
+from .training.train import train_fold
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -61,25 +63,28 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "train":
         if args.run not in settings.runs:
             raise SystemExit(f"--run must be one of {', '.join(settings.runs)}")
-        cfg, folder = settings.config(args.run), args.runs / args.run / final.FOLDER
+        cfg, folder = (
+            settings.config(args.run),
+            args.runs / args.run / final_test.FOLDER,
+        )
         if args.run in settings.ours:
-            done = engine.train_fold(args.data, folder, HOLDOUT, cfg, args.device)
+            done = train_fold(args.data, folder, HOLDOUT, cfg, args.device)
             print(json.dumps(done, indent=2))
         else:
             yolo = settings.raw["yolov8s_seg"]
-            baseline.train(
+            yolo_baseline.train(
                 args.data, folder, HOLDOUT, cfg, args.device,
                 yolo["weights"], yolo["epochs"],
             )  # fmt: skip
     elif args.command == "select":
-        chosen = final.select(args.data, args.runs, settings, args.device)
+        chosen = final_test.select(args.data, args.runs, settings, args.device)
         print(json.dumps(chosen["confidence"], indent=2))
     elif args.command == "test":
         confidence = settings.confidences()
         if args.confidences == "selected":
             chosen = json.loads((args.runs / "confidences.json").read_text())
             confidence = chosen["confidence"]
-        result = final.test(
+        result = final_test.test(
             args.data, args.runs, args.results, settings, args.device, confidence
         )
         short = {k: v for k, v in result.items() if k != "models"}
@@ -87,7 +92,7 @@ def main(argv: list[str] | None = None) -> None:
     elif args.command == "check":
         result = json.loads((args.results / "result.json").read_text())
         expected = json.loads(args.expected.read_text())
-        problems = final.check(result, expected, args.tolerance)
+        problems = final_test.check(result, expected, args.tolerance)
         for name in ("ours", "yolov8s_seg"):
             got, reported = result[name]["dice"], expected[name]["dice"]
             print(f"{name:12} Dice {got:.4f}, reported {reported:.4f}")

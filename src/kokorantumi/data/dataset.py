@@ -16,12 +16,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 import torch
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 
+from ..config import Config
 from .btxrd import convert, print_report
-from .config import Config
+from .filtering import apply_sg_filter
 from .labels import Letterbox, parse_label_file
-from .osgdf import apply_sg_filter
 from .splits import assign_folds, assign_holdout, cv_roles, fold_summary
 
 HASH_DISTANCE = 6
@@ -233,3 +233,13 @@ def write_overlays(records, out_dir: Path, cfg: Config, count: int) -> None:
         for x1, y1, x2, y2 in boxes.astype(int).tolist():
             cv2.rectangle(canvas, (x1, y1), (x2, y2), (0, 255, 0), 1)
         cv2.imwrite(str(out_dir / f"{Path(record['image_path']).stem}.png"), canvas)
+
+
+def loader(dataset, cfg: Config, shuffle=False):
+    return DataLoader(
+        dataset,
+        batch_size=cfg.batch_size,
+        shuffle=shuffle,
+        num_workers=cfg.workers,
+        collate_fn=collate,
+    )
