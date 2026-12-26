@@ -11,12 +11,12 @@ import cv2
 import numpy as np
 import pytest
 import torch
+from kokorantumi.model import Kokorantumi
 
 from kokorantumi import cli, engine, fheo, metrics, osgdf, verify
 from kokorantumi.cli import ABLATIONS
 from kokorantumi.config import Config
 from kokorantumi.data import load_split, prepare
-from kokorantumi.model import Kokorantumi
 
 SMALL = {
     "image_size": 256,
@@ -504,9 +504,9 @@ def test_box_quality_reports_buckets_jitter_and_padding(tmp_path):
 
 def test_rescue_uses_weak_boxes_only_when_asked_and_logs_its_decision(tmp_path):
     import torch
+    from kokorantumi.model import Kokorantumi
 
     from kokorantumi import rescue
-    from kokorantumi.model import Kokorantumi
 
     root = tmp_path / "raw"
     make_btxrd(root, count=30)
