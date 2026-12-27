@@ -7,6 +7,7 @@ name = "roi-guided-bone-tumor-segmentation"
 version = "0.2.0"
 description = "ROI guided relational yolo-segnet transformer for bone tumor detection"
 readme = "README.md"
+license = { text = "AGPL-3.0-only" }
 requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Python :: 3",

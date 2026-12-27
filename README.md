@@ -90,3 +90,9 @@ Inside `src/kokorantumi/`:
   different X-rays of one patient could still be in different parts.
 - The same test images were used in earlier comparisons. The final models were scored
   on them once.
+
+## Licence
+
+Copyright (C) 2026 Eastwood & Otabil. [GNU AGPL-3.0](LICENSE), because the model is
+built on Ultralytics YOLOv8, which uses that licence. Versions before 27 December 2026
+were released under [MIT](LICENSE-MIT), and that notice still covers the code from them.
