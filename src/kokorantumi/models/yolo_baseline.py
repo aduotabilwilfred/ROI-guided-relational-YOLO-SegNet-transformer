@@ -87,24 +87,15 @@ def _mask(polygons, size: int) -> np.ndarray:
     return mask
 
 
-def rows_at(
-    data_dir: Path,
-    out_dir: Path,
-    fold: int,
-    cfg: Config,
-    device: str,
-    part: str,
-    grid,
-) -> tuple[dict, list]:
-    """One pass over the images, then {confidence: rows} for every confidence
-    in `grid`, keeping the best `max_rois` boxes like our model. Also the
-    detections, which do not depend on the confidence."""
+def predictions(
+    data_dir: Path, out_dir: Path, fold: int, cfg: Config, device: str, part: str
+):
+    """For every image: its record, the true mask and boxes, and YOLO's boxes,
+    scores and outlines, best first, on our canvas."""
     from ultralytics import YOLO
 
     model = YOLO(str(out_dir / "train" / "weights" / "best.pt"))
     size = cfg.image_size
-    by_conf = {conf: [] for conf in grid}
-    detections = []
     for record in load_split(data_dir, fold, cfg)[part]:
         _, truth_polygons = load_example(record, size)
         truth, boxes = targets(truth_polygons, size)
@@ -132,11 +123,33 @@ def rows_at(
             if len(order)
             else np.zeros((0, 4))
         )
-        detections.append({"boxes": corners, "scores": scores[order], "truth": boxes})
+        yield record, truth, boxes, corners, scores[order], shapes
+
+
+def rows_at(
+    data_dir: Path,
+    out_dir: Path,
+    fold: int,
+    cfg: Config,
+    device: str,
+    part: str,
+    grid,
+) -> tuple[dict, list]:
+    """One pass over the images, then {confidence: rows} for every confidence
+    in `grid`, keeping the best `max_rois` boxes like our model. Also the
+    detections, which do not depend on the confidence."""
+    by_conf = {conf: [] for conf in grid}
+    detections = []
+    for record, truth, boxes, corners, scores, shapes in predictions(
+        data_dir, out_dir, fold, cfg, device, part
+    ):
+        detections.append({"boxes": corners, "scores": scores, "truth": boxes})
         for conf, rows in by_conf.items():
-            keep = [k for k, s in enumerate(scores[order]) if s >= conf]
+            keep = [k for k, s in enumerate(scores) if s >= conf]
             keep = keep[: cfg.max_rois]
-            predicted = _mask([shapes[k] for k in keep if len(shapes[k]) > 2], size)
+            predicted = _mask(
+                [shapes[k] for k in keep if len(shapes[k]) > 2], cfg.image_size
+            )
             rows.append(
                 {
                     "name": Path(record["image_path"]).name,

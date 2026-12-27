@@ -14,7 +14,8 @@ from kokorantumi import cli
 from kokorantumi.config import Config
 from kokorantumi.data import filtering
 from kokorantumi.data.dataset import HOLDOUT, load_split, prepare
-from kokorantumi.evaluation import final_test, metrics
+from kokorantumi.evaluation import final_test, metrics, several
+from kokorantumi.evaluation.predict import evaluate
 from kokorantumi.models import yolo_baseline
 from kokorantumi.models.network import Kokorantumi, budget
 from kokorantumi.settings import DEFAULT, Settings
@@ -34,7 +35,7 @@ SMALL = {
 }
 
 
-def make_btxrd(root, count=30):
+def make_btxrd(root, count=30, second_tumour=False):
     """A tiny stand-in for the Kaggle layout: images/, Annotations/, dataset.csv."""
     rng = np.random.default_rng(0)
     (root / "images").mkdir(parents=True)
@@ -53,6 +54,10 @@ def make_btxrd(root, count=30):
                 {"shape_type": "polygon", "points": points.tolist()},
                 {"shape_type": "rectangle", "points": [[0, 0], [9, 9]]},
             ]
+            if second_tumour and i % 4 == 1:  # half of the tumour images
+                corner = [[20, 20], [60, 20], [60, 60], [20, 60]]
+                cv2.fillPoly(image, [np.array(corner, np.int32)], 230)
+                shapes.append({"shape_type": "polygon", "points": corner})
             (root / "Annotations" / f"IMG{i:03d}.json").write_text(
                 json.dumps({"imageHeight": 240, "imageWidth": 320, "shapes": shapes})
             )
@@ -270,7 +275,7 @@ def test_checkpoints_saved_before_the_reorganisation_still_load(tmp_path):
 
 
 def test_every_command_from_raw_data_to_the_check(tmp_path, monkeypatch, capsys):
-    make_btxrd(tmp_path / "raw", 60)
+    make_btxrd(tmp_path / "raw", 60, second_tumour=True)
     raw = yaml.safe_load(DEFAULT.read_text())
     raw["ours"]["settings"].update(SMALL)
     raw["yolov8s_seg"].update(epochs=1, weights="yolov8s-seg.yaml")
@@ -303,6 +308,16 @@ def test_every_command_from_raw_data_to_the_check(tmp_path, monkeypatch, capsys)
     with pytest.raises(SystemExit, match="NOT REPRODUCED: 1"):
         command("check", f"--expected={tmp_path / 'other.json'}")
 
+    monkeypatch.setattr(several.select, "__defaults__", ((0.001, 0.01),))
+    with pytest.raises(SystemExit, match="several-select first"):
+        command("several-test")
+    command("several-select")
+    command("several-test")
+    result = json.loads((tmp_path / "results" / "several_result.json").read_text())
+    assert set(result["one_box"]) == set(result["chosen"]) == {"ours", "yolov8s_seg"}
+    assert result["images_with_several_tumours"] > 0
+    assert list((tmp_path / "results" / "several_examples").glob("*.png"))
+
     # our two models alone, as published: same scores, no YOLO runs needed
     full = tmp_path / "full.json"
     (tmp_path / "results" / "result.json").rename(full)
@@ -330,3 +345,37 @@ def test_yolo_rows_use_our_split_and_format(data, tmp_path):
     records = load_split(data, HOLDOUT, cfg)["test"]
     assert names == [r["image_path"].rsplit("/", 1)[-1] for r in records]
     assert set(by_conf) == {0.001, 0.5} and len(boxes) == len(names)
+
+
+def test_drawing_several_boxes_scores_like_the_model_itself(tmp_path, monkeypatch):
+    make_btxrd(tmp_path / "raw", 40, second_tumour=True)
+    prepare(tmp_path / "raw", tmp_path / "data", Config(**SMALL))
+    cfg = Config(**SMALL)
+    model = Kokorantumi(cfg).eval()
+    model.decoder.predict.bias.data += 20  # every region is filled
+    boxes = torch.tensor(  # the central tumour, the corner one, empty bone
+        [
+            [90.0, 90.0, 165.0, 165.0],
+            [16.0, 48.0, 48.0, 80.0],
+            [200.0, 60.0, 240.0, 90.0],
+        ]
+    )
+    scores = torch.tensor([0.9, 0.6, 0.2])
+    monkeypatch.setattr(
+        model, "detections", lambda raw, *_: [(boxes, scores)] * len(raw[0])
+    )
+    monkeypatch.setattr(several, "load_model", lambda *_: (model, cfg, None))
+    images = several._ours(tmp_path / "data", tmp_path, "cpu", "test")
+    records = load_split(tmp_path / "data", HOLDOUT, cfg)["test"]
+    drawn = []
+    for conf, count in ((0.5, 1), (0.5, 5), (0.1, 2), (0.1, 5), (0.95, 5)):
+        model.cfg = Config.from_dict({**cfg.to_dict(), "conf": conf, "max_rois": count})
+        direct, _ = evaluate(model, records, model.cfg, None, "cpu")
+        ours = several.rows(images, conf, count)
+        for a, b in zip(direct, ours):
+            assert all(a[k] == b[k] for k in a if k != "hd95")
+        drawn.append(ours[0]["predicted_pixels"])
+    one, both, same, three, none = drawn
+    assert none == 0 < one < both == same < three
+    two = [i for i in images if i["tumours"] == 2]
+    assert two and all(i["drawn"][2]["dice"] > i["drawn"][1]["dice"] for i in two)

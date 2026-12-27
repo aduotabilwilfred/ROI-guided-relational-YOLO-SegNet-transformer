@@ -5,6 +5,8 @@ train     one run from reproduce/config.yaml, e.g. --run ema_seed44
 select    choose every run's confidence on the validation images
 test      score the test images
 check     compare the scores with reproduce/expected.json
+several-select, several-test
+          is more than one tumour per X-ray better? See evaluation/several.py
 budget    count parameters and FLOPs
 """
 
@@ -17,7 +19,7 @@ from pathlib import Path
 import torch
 
 from .data.dataset import HOLDOUT, prepare
-from .evaluation import final_test
+from .evaluation import final_test, several
 from .models import yolo_baseline
 from .models.network import budget
 from .settings import DEFAULT, Settings
@@ -31,7 +33,17 @@ def main(argv: list[str] | None = None) -> None:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
-        "command", choices=("prepare", "train", "select", "test", "check", "budget")
+        "command",
+        choices=(
+            "prepare",
+            "train",
+            "select",
+            "test",
+            "check",
+            "several-select",
+            "several-test",
+            "budget",
+        ),
     )
     parser.add_argument("--config", type=Path, default=DEFAULT)
     parser.add_argument("--raw", type=Path, help="prepare: the BTXRD folder")
@@ -112,6 +124,12 @@ def main(argv: list[str] | None = None) -> None:
             print("\n".join(problems))
             raise SystemExit(f"NOT REPRODUCED: {len(problems)} scores differ")
         print(f"REPRODUCED: every score is within {args.tolerance} of the reported one")
+    elif args.command == "several-select":
+        chosen = several.select(args.data, args.runs, settings, args.device)
+        print(json.dumps(chosen, indent=2))
+    elif args.command == "several-test":
+        result = several.test(args.data, args.runs, args.results, settings, args.device)
+        print(json.dumps(result, indent=2))
     elif args.command == "budget":
         print(json.dumps(budget(settings.config()), indent=2))
 

@@ -137,11 +137,17 @@ def _interval(values) -> dict:
     }
 
 
-def draw_examples(data_dir, folder, conf, device, out_dir) -> None:
+def draw_examples(
+    data_dir, folder, conf, device, out_dir, max_rois=None, only=None
+) -> None:
     """Test tumours spread evenly from smallest to largest, not hand-picked.
     Green: the expert's outline. Red: ours."""
     model, cfg, sg = load_model(folder, conf, device)
+    if max_rois:
+        model.cfg = Config.from_dict({**cfg.to_dict(), "max_rois": max_rois})
     records = [r for r in load_split(data_dir, HOLDOUT, cfg)["test"] if r["has_tumour"]]
+    if only is not None:
+        records = [r for r in records if Path(r["image_path"]).name in only]
     shares = tumour_shares(records)
     records.sort(key=lambda r: shares[Path(r["image_path"]).name])
     picks = np.linspace(0, len(records) - 1, min(EXAMPLES, len(records))).astype(int)
