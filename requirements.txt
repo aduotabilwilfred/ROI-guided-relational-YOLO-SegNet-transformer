@@ -1,11 +1,11 @@
-# Ultralytics is pinned to the version used for the reported results. The other
-# versions of those Kaggle sessions were not recorded; the notebooks in
-# reproduce/ now save theirs to environment.txt.
+# The versions that gave the reported scores in reproduce/2_test.ipynb on Kaggle,
+# 27 December 2026 (torch and torchvision there were the CUDA 13.0 builds).
 ultralytics==8.4.241
-torch>=2.0
-torchvision
-numpy
-opencv-python
-scipy
+torch==2.11.0
+torchvision==0.26.0
+numpy==2.1.3
+opencv-python==4.14.0.94
+scipy==1.16.3
+# not recorded in that run
 pyyaml
 pytest
