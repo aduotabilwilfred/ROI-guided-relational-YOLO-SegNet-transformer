@@ -303,6 +303,20 @@ def test_every_command_from_raw_data_to_the_check(tmp_path, monkeypatch, capsys)
     with pytest.raises(SystemExit, match="NOT REPRODUCED: 1"):
         command("check", f"--expected={tmp_path / 'other.json'}")
 
+    # our two models alone, as published: same scores, no YOLO runs needed
+    full = tmp_path / "full.json"
+    (tmp_path / "results" / "result.json").rename(full)
+    for name in Settings().yolo:
+        (tmp_path / "runs" / name).rename(tmp_path / f"away_{name}")
+    command("test", "--confidences", "selected", "--ours-only")
+    alone = json.loads((tmp_path / "results" / "result.json").read_text())
+    assert set(alone["models"]) == set(Settings().ours)
+    assert "yolov8s_seg" not in alone and "dice_difference" not in alone
+    command("check", f"--expected={full}")
+    assert "comparison was not checked" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="NOT REPRODUCED"):  # still a real check
+        command("check", f"--expected={tmp_path / 'other.json'}")
+
 
 def test_yolo_rows_use_our_split_and_format(data, tmp_path):
     cfg = Config(**SMALL)

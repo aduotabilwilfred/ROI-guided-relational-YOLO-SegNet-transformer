@@ -48,6 +48,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--expected", type=Path, default=DEFAULT.with_name("expected.json")
     )
+    parser.add_argument(
+        "--ours-only", action="store_true", help="test: leave the YOLOv8s-seg runs out"
+    )
     parser.add_argument("--tolerance", type=float, default=0.005)
     parser.add_argument(
         "--device", default="cuda" if torch.cuda.is_available() else "cpu"
@@ -85,7 +88,13 @@ def main(argv: list[str] | None = None) -> None:
             chosen = json.loads((args.runs / "confidences.json").read_text())
             confidence = chosen["confidence"]
         result = final_test.test(
-            args.data, args.runs, args.results, settings, args.device, confidence
+            args.data,
+            args.runs,
+            args.results,
+            settings,
+            args.device,
+            confidence,
+            args.ours_only,
         )
         short = {k: v for k, v in result.items() if k != "models"}
         print(json.dumps(short, indent=2))
@@ -94,6 +103,9 @@ def main(argv: list[str] | None = None) -> None:
         expected = json.loads(args.expected.read_text())
         problems = final_test.check(result, expected, args.tolerance)
         for name in ("ours", "yolov8s_seg"):
+            if name not in result:
+                print(f"{name:12} not tested, so the comparison was not checked")
+                continue
             got, reported = result[name]["dice"], expected[name]["dice"]
             print(f"{name:12} Dice {got:.4f}, reported {reported:.4f}")
         if problems:

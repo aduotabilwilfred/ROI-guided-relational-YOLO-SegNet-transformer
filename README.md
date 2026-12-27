@@ -37,7 +37,9 @@ Upload the notebook to Kaggle and follow its first cell. The first gives the
 reported scores within rounding. The second gives similar scores, not equal ones,
 because GPU training is not exactly repeatable.
 
-**Trained models:** not published yet. They are needed for `2_test.ipynb`.
+**Trained models:** [Hugging Face](https://huggingface.co/wills004/lightweight-roi-guided-yolo-segnet-transformer-for-bone-tumor-segmentation).
+`2_test.ipynb` downloads our two. The YOLOv8s-seg models we trained for comparison are
+not published, so checking that comparison means training them with `1_train.ipynb`.
 
 The same steps by hand:
 
@@ -49,8 +51,9 @@ python -m kokorantumi.cli select                     # confidences, validation i
 python -m kokorantumi.cli test --confidences selected
 ```
 
-With the saved models in `outputs/runs`, use `test` and then `check` instead of the
-last three commands.
+With our downloaded models saved as `outputs/runs/ema_seed44/fold_5/best.pt` and
+`outputs/runs/ema_seed45/fold_5/best.pt`, use `test --ours-only` and then `check`
+instead of the last three commands.
 
 All settings are in [reproduce/config.yaml](reproduce/config.yaml), and the code
 reads that file. The data is the

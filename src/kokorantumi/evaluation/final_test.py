@@ -170,13 +170,15 @@ def test(
     settings: Settings,
     device: str,
     confidence: dict[str, float],
+    ours_only: bool = False,
 ) -> dict:
-    """Score every run on the test images and write the results to out_dir."""
+    """Score every run on the test images and write the results to out_dir.
+    With ours_only, the YOLOv8s-seg runs and the comparison are left out."""
     split = load_split(data_dir, HOLDOUT, settings.config())
     shares = tumour_shares(split["test"])
     (out_dir / "predictions").mkdir(parents=True, exist_ok=True)
     models, dice, normals, names = {}, {}, 0, None
-    for name in settings.runs:
+    for name in settings.ours if ours_only else settings.runs:
         conf = confidence[name]
         by_conf, detections = rows_by_confidence(
             data_dir, runs_dir / name / FOLDER, name, settings, device, "test", (conf,)
@@ -216,19 +218,20 @@ def test(
         }
 
     ours, ours_summary = average(settings.ours)
-    yolo, yolo_summary = average(settings.yolo)
     result = {
         "part": "test",
         "tumour_images": len(ours),
         "normal_images": normals,
         "ours": ours_summary,
-        "yolov8s_seg": yolo_summary,
-        "dice_difference": {
+        "ours_only": ours_only,
+    }
+    if not ours_only:
+        yolo, result["yolov8s_seg"] = average(settings.yolo)
+        result["dice_difference"] = {
             "meaning": "ours minus yolov8s_seg, seed average, same tumour images",
             **_interval(ours - yolo),
-        },
-        "models": models,
-    }
+        }
+    result["models"] = models
     first = next(iter(settings.ours))
     draw_examples(
         data_dir, runs_dir / first / FOLDER, confidence[first], device,
@@ -259,6 +262,13 @@ def _numbers(value, path="") -> dict[str, float]:
 def check(result: dict, expected: dict, tolerance: float) -> list[str]:
     """Lines describing every score further than `tolerance` from the reported
     one. Counts of images may differ by two, distances in pixels by one."""
+    if result.get("ours_only"):
+        expected = {
+            "ours": expected["ours"],
+            "tumour_images": expected["tumour_images"],
+            "normal_images": expected["normal_images"],
+            "models": {n: expected["models"][n] for n in result["models"]},
+        }
     ours, reported = _numbers(result), _numbers(expected)
     problems = [f"{key}: missing" for key in reported if key not in ours]
     for key in reported.keys() & ours.keys():
