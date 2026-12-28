@@ -42,7 +42,7 @@ class Config:
     # inference
     conf: float = 0.25  # [R]
     nms_iou: float = 0.7  # [R]
-    max_rois: int = 1  # [R] top-1; raise to union several lesions
+    max_rois: int = 1  # [R] tumours outlined per X-ray, best first
 
     def to_dict(self) -> dict:
         return asdict(self)

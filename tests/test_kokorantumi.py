@@ -3,6 +3,7 @@
 import csv
 import json
 import random
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -14,8 +15,7 @@ from kokorantumi import cli
 from kokorantumi.config import Config
 from kokorantumi.data import filtering
 from kokorantumi.data.dataset import HOLDOUT, load_split, prepare
-from kokorantumi.evaluation import final_test, metrics, several
-from kokorantumi.evaluation.predict import evaluate
+from kokorantumi.evaluation import final_test, metrics
 from kokorantumi.models import yolo_baseline
 from kokorantumi.models.network import Kokorantumi, budget
 from kokorantumi.settings import DEFAULT, Settings
@@ -265,8 +265,8 @@ def test_checkpoints_saved_before_the_reorganisation_still_load(tmp_path):
     old = {**cfg.to_dict(), "tta": 0, "mask_gate": 0.0, "decision": "classifier"}
     state = {"model": model.state_dict(), "sg": None, "config": old}
     torch.save(state, tmp_path / "best.pt")
-    loaded, own, _ = final_test.load_model(tmp_path, 0.15, "cpu")
-    assert own.conf == 0.15
+    loaded, own, _ = final_test.load_model(tmp_path, 0.15, "cpu", 5)
+    assert (own.conf, own.max_rois) == (0.15, 5)
     image = torch.rand(1, 3, 256, 256)
     model.cfg = own
     assert torch.equal(
@@ -308,16 +308,6 @@ def test_every_command_from_raw_data_to_the_check(tmp_path, monkeypatch, capsys)
     with pytest.raises(SystemExit, match="NOT REPRODUCED: 1"):
         command("check", f"--expected={tmp_path / 'other.json'}")
 
-    monkeypatch.setattr(several.select, "__defaults__", ((0.001, 0.01),))
-    with pytest.raises(SystemExit, match="several-select first"):
-        command("several-test")
-    command("several-select")
-    command("several-test")
-    result = json.loads((tmp_path / "results" / "several_result.json").read_text())
-    assert set(result["one_box"]) == set(result["chosen"]) == {"ours", "yolov8s_seg"}
-    assert result["images_with_several_tumours"] > 0
-    assert list((tmp_path / "results" / "several_examples").glob("*.png"))
-
     # our two models alone, as published: same scores, no YOLO runs needed
     full = tmp_path / "full.json"
     (tmp_path / "results" / "result.json").rename(full)
@@ -347,35 +337,49 @@ def test_yolo_rows_use_our_split_and_format(data, tmp_path):
     assert set(by_conf) == {0.001, 0.5} and len(boxes) == len(names)
 
 
-def test_drawing_several_boxes_scores_like_the_model_itself(tmp_path, monkeypatch):
+def test_every_tumour_is_outlined_up_to_the_limit(tmp_path, monkeypatch):
     make_btxrd(tmp_path / "raw", 40, second_tumour=True)
     prepare(tmp_path / "raw", tmp_path / "data", Config(**SMALL))
-    cfg = Config(**SMALL)
-    model = Kokorantumi(cfg).eval()
+    model = Kokorantumi(Config(**SMALL)).eval()
     model.decoder.predict.bias.data += 20  # every region is filled
-    boxes = torch.tensor(  # the central tumour, the corner one, empty bone
-        [
-            [90.0, 90.0, 165.0, 165.0],
-            [16.0, 48.0, 48.0, 80.0],
-            [200.0, 60.0, 240.0, 90.0],
-        ]
+    boxes = torch.tensor(  # the central tumour, then the corner one
+        [[90.0, 90.0, 165.0, 165.0], [16.0, 48.0, 48.0, 80.0]]
     )
-    scores = torch.tensor([0.9, 0.6, 0.2])
     monkeypatch.setattr(
-        model, "detections", lambda raw, *_: [(boxes, scores)] * len(raw[0])
+        model,
+        "detections",
+        lambda raw, *_: [(boxes, torch.tensor([0.9, 0.6]))] * len(raw[0]),
     )
-    monkeypatch.setattr(several, "load_model", lambda *_: (model, cfg, None))
-    images = several._ours(tmp_path / "data", tmp_path, "cpu", "test")
-    records = load_split(tmp_path / "data", HOLDOUT, cfg)["test"]
-    drawn = []
-    for conf, count in ((0.5, 1), (0.5, 5), (0.1, 2), (0.1, 5), (0.95, 5)):
-        model.cfg = Config.from_dict({**cfg.to_dict(), "conf": conf, "max_rois": count})
-        direct, _ = evaluate(model, records, model.cfg, None, "cpu")
-        ours = several.rows(images, conf, count)
-        for a, b in zip(direct, ours):
-            assert all(a[k] == b[k] for k in a if k != "hd95")
-        drawn.append(ours[0]["predicted_pixels"])
-    one, both, same, three, none = drawn
-    assert none == 0 < one < both == same < three
-    two = [i for i in images if i["tumours"] == 2]
-    assert two and all(i["drawn"][2]["dice"] > i["drawn"][1]["dice"] for i in two)
+
+    def load(folder, conf, device, max_tumours):
+        cfg = Config(**{**SMALL, "conf": conf, "max_rois": max_tumours})
+        return model, cfg, None
+
+    monkeypatch.setattr(final_test, "load_model", load)
+    settings = Settings()
+    assert settings.max_tumours == 5 and settings.config().max_rois == 1
+    found = {}
+    for limit in (1, 5):
+        settings.max_tumours = limit
+        by_conf, _ = final_test.rows_by_confidence(
+            tmp_path / "data",
+            tmp_path,
+            "ema_seed44",
+            settings,
+            "cpu",
+            "test",
+            (0.5, 0.7),
+        )
+        found[limit] = by_conf
+    records = load_split(tmp_path / "data", HOLDOUT, Config(**SMALL))["test"]
+    two = {
+        Path(r["image_path"]).name
+        for r in records
+        if len(Path(r["label_path"]).read_text().splitlines()) == 2
+    }
+    assert two
+    for one, five, high in zip(found[1][0.5], found[5][0.5], found[5][0.7]):
+        assert one["predicted_pixels"] < five["predicted_pixels"]
+        assert high["predicted_pixels"] == one["predicted_pixels"]  # 0.6 is dropped
+        if one["name"] in two:
+            assert five["dice"] > one["dice"]

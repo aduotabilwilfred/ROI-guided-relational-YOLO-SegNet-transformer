@@ -11,20 +11,27 @@ This is a research model. It is not for use with patients.
 ## Results
 
 557 test X-rays (280 with a tumour, 277 normal). Each figure is the average of two
-training runs with different seeds. A missed tumour counts as Dice 0.
+training runs with different seeds. A missed tumour counts as Dice 0. Both models
+outline up to five tumours per X-ray.
 
 | | Ours (12.3M parameters) | YOLOv8s-seg |
 |---|---|---|
-| Dice (95% interval) | **0.559** (0.515 to 0.600) | 0.530 (0.490 to 0.570) |
+| Dice (95% interval) | **0.582** (0.541 to 0.624) | 0.562 (0.523 to 0.601) |
 | Normal X-rays left clean | 97.5% | 95.3% |
 | AUC, tumour or normal | 0.969 | 0.940 |
 | Accuracy at a 0.5 cut-off | 89.9% | 79.8% |
 
-Ours minus YOLOv8s-seg: Dice +0.028, 95% interval -0.003 to +0.062. The interval
+Ours minus YOLOv8s-seg: Dice +0.021, 95% interval -0.010 to +0.054. The interval
 includes zero, so the difference is not statistically significant. A 0.5 cut-off
 does not suit YOLO's scores, so compare the AUC rather than the accuracy.
 
-Every number is in [reproduce/expected.json](reproduce/expected.json).
+**The first result was 0.559** (YOLOv8s-seg 0.530), with both models limited to one
+tumour per X-ray. The limit of five was then chosen on the validation images and scored
+on the same test images, so 0.582 is a follow-up, not a fresh test. Nothing was trained
+again, and no other row of the table changed.
+
+Every number is in [expected.json](reproduce/expected.json), and those of the first
+result in [expected_one_tumour.json](reproduce/expected_one_tumour.json).
 
 ## Reproduce
 
@@ -54,6 +61,9 @@ python -m kokorantumi.cli test --confidences selected
 With our downloaded models saved as `outputs/runs/ema_seed44/fold_5/best.pt` and
 `outputs/runs/ema_seed45/fold_5/best.pt`, use `test --ours-only` and then `check`
 instead of the last three commands.
+
+For the first result, add `--max-tumours 1` to `test`, and
+`--expected reproduce/expected_one_tumour.json` to `check`.
 
 All settings are in [reproduce/config.yaml](reproduce/config.yaml), and the code
 reads that file. The data is the
@@ -85,11 +95,12 @@ Inside `src/kokorantumi/`:
 
 - The model misses tumours: 56 and 43 of the 280 tumour X-rays at a 0.5 cut-off,
   for seeds 44 and 45. Small tumours are missed most.
-- It draws one outline per X-ray, so a second tumour is not drawn.
+- With several tumours in one X-ray it can still miss one, or outline a place without a
+  tumour.
 - One dataset, with no patient IDs. Near-identical X-rays are kept together, but two
   different X-rays of one patient could still be in different parts.
-- The same test images were used in earlier comparisons. The final models were scored
-  on them once.
+- The same test images were used in earlier comparisons, and twice for the final models:
+  with one tumour per X-ray, then with up to five.
 
 ## Licence
 

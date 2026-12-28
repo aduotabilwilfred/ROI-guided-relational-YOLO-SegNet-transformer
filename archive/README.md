@@ -6,7 +6,8 @@ what was tried.
 ## experiments/
 
 The experiments that led to the final model. Their notebooks check out commit
-`8a38be5`, the last version that still contained all of this code, so they still run.
+`8a38be5`, the last version that still contained all of this code, so they still run
+(`several_tumours` checks out `bd34a38`).
 To browse that version: `git checkout 8a38be5`.
 
 | Notebook | Question | Result |
@@ -19,7 +20,8 @@ To browse that version: `git checkout 8a38be5`.
 | `kokorantumi_rescue` | Use a weak box when the classifier says tumour | Test Dice 0.514 to 0.543, but false masks 2.5% to 5.8%, dropped |
 | `kokorantumi_oversample` | Show small tumours three times as often, two seeds (validation) | +0.009 (-0.014 to +0.032), dropped |
 | `kokorantumi_ema` | Average the weights, two seeds (validation) | +0.021 (+0.000 to +0.044), **kept** |
-| `kokorantumi_final` | Final test | The reported results |
+| `kokorantumi_final` | Final test, one tumour per X-ray | Test Dice 0.559, YOLOv8s-seg 0.530 |
+| `several_tumours` | Outline up to five tumours per X-ray, same models | Test Dice 0.582, YOLOv8s-seg 0.562, false masks unchanged, **kept** |
 
 Retraining the first version with another seed moved validation Dice from 0.562 to
 0.603, so differences of about 0.04 between single runs can be chance.

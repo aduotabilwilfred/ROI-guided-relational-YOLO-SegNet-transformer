@@ -7,6 +7,10 @@ split:
   seed: 42            # 70/15/15, near-identical X-rays kept together
   part: holdout
 
+# Outline up to this many tumours per X-ray when testing, for every model. Chosen on
+# the validation images from 1, 2, 3 and 5 (archive/experiments, several_tumours).
+max_tumours: 5
+
 # Best Dice on the validation images while at least this share of normal
 # validation images has no mask. Used for every model.
 min_normal_clean: 0.95
@@ -45,7 +49,7 @@ ours:
     # detection during training; testing uses each run's confidence above
     conf: 0.25
     nms_iou: 0.7
-    max_rois: 1           # one outline per X-ray
+    max_rois: 1           # validation during training used one tumour; see max_tumours
 
 yolov8s_seg:
   weights: yolov8s-seg.pt

@@ -29,10 +29,17 @@ EXAMPLES = 12
 FOLDER = f"fold_{HOLDOUT}"
 
 
-def load_model(folder: Path, conf: float, device: str):
+def load_model(folder: Path, conf: float, device: str, max_tumours: int):
     """(model, its settings, its filter) from a trained run's best.pt."""
     state = torch.load(folder / "best.pt", map_location="cpu", weights_only=False)
-    cfg = Config.from_dict({**state["config"], "conf": conf, "pretrained": ""})
+    cfg = Config.from_dict(
+        {
+            **state["config"],
+            "conf": conf,
+            "max_rois": max_tumours,
+            "pretrained": "",
+        }
+    )
     model = Kokorantumi(cfg).to(device).eval()
     model.load_state_dict(state["model"])
     return model, cfg, state["sg"]
@@ -86,10 +93,10 @@ def measure(rows: list[dict], shares: dict[str, float]) -> dict:
 def rows_by_confidence(data_dir, folder, name, settings, device, part, grid):
     """({confidence: rows}, detections) of one trained run."""
     if name in settings.yolo:
-        return yolo_baseline.rows_at(
-            data_dir, folder, HOLDOUT, settings.config(name), device, part, grid
-        )
-    model, cfg, sg = load_model(folder, grid[0], device)
+        cfg = settings.config(name)
+        cfg = Config.from_dict({**cfg.to_dict(), "max_rois": settings.max_tumours})
+        return yolo_baseline.rows_at(data_dir, folder, HOLDOUT, cfg, device, part, grid)
+    model, cfg, sg = load_model(folder, grid[0], device, settings.max_tumours)
     records = load_split(data_dir, HOLDOUT, cfg)[part]
     by_conf, detections = {}, []
     for conf in grid:
@@ -137,17 +144,11 @@ def _interval(values) -> dict:
     }
 
 
-def draw_examples(
-    data_dir, folder, conf, device, out_dir, max_rois=None, only=None
-) -> None:
+def draw_examples(data_dir, folder, conf, device, max_tumours, out_dir) -> None:
     """Test tumours spread evenly from smallest to largest, not hand-picked.
     Green: the expert's outline. Red: ours."""
-    model, cfg, sg = load_model(folder, conf, device)
-    if max_rois:
-        model.cfg = Config.from_dict({**cfg.to_dict(), "max_rois": max_rois})
+    model, cfg, sg = load_model(folder, conf, device, max_tumours)
     records = [r for r in load_split(data_dir, HOLDOUT, cfg)["test"] if r["has_tumour"]]
-    if only is not None:
-        records = [r for r in records if Path(r["image_path"]).name in only]
     shares = tumour_shares(records)
     records.sort(key=lambda r: shares[Path(r["image_path"]).name])
     picks = np.linspace(0, len(records) - 1, min(EXAMPLES, len(records))).astype(int)
@@ -226,6 +227,7 @@ def test(
     ours, ours_summary = average(settings.ours)
     result = {
         "part": "test",
+        "max_tumours": settings.max_tumours,
         "tumour_images": len(ours),
         "normal_images": normals,
         "ours": ours_summary,
@@ -240,9 +242,13 @@ def test(
     result["models"] = models
     first = next(iter(settings.ours))
     draw_examples(
-        data_dir, runs_dir / first / FOLDER, confidence[first], device,
+        data_dir,
+        runs_dir / first / FOLDER,
+        confidence[first],
+        device,
+        settings.max_tumours,
         out_dir / "examples",
-    )  # fmt: skip
+    )
     (out_dir / "result.json").write_text(json.dumps(result, indent=2))
     return result
 

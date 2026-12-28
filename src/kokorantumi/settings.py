@@ -22,6 +22,7 @@ class Settings:
         self.ours = self.raw["ours"]["runs"]
         self.yolo = self.raw["yolov8s_seg"]["runs"]
         self.runs = {**self.ours, **self.yolo}
+        self.max_tumours = self.raw["max_tumours"]
         self.max_false_masks = round(1 - self.raw["min_normal_clean"], 6)
 
     def config(self, run: str = "") -> Config:
